@@ -97,6 +97,12 @@ dispenser inventory and preserves its original JSON type. The safe schema report
 shows the field's presence and type when Hero supplies it. Server acceptance
 and device rollout remain unverified by the offline tests.
 
+`MedicationDetailsView` (21580) uses `max_doses` to gate its as-needed control
+for a stored medication. Button discovery requires a loaded slot, a stable
+`hero_pill_id`, and a positive integer `max_doses` in the inventory. A button
+requests one pill and rechecks its medication on a fresh snapshot before
+running Hero's preflight.
+
 Both actions share the connection's dispense lock. The as-needed journal stores
 Home Assistant request IDs, timestamps, and outcomes. Handled request IDs are
 retained for 48 hours. An uncertain outcome holds remote dispensing until an

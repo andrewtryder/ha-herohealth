@@ -94,6 +94,7 @@ SAFE_SCHEMA_KEYS = frozenset(
         "config",
         "pills",
         "hero_pill_id",
+        "max_doses",
         "dates",
         "times",
         "doses",

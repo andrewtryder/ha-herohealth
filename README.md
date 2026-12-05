@@ -61,15 +61,22 @@ The integration includes a safety-gated button entity (`button.hero_health_dispe
 
 ### As-needed dispensing
 
-Enable as-needed dispensing for the medication in the Hero app. In Home Assistant,
-find its slot sensor in **Developer Tools → States** and verify the medication name.
-If Hero supplies a `hero_pill_id` attribute, copy it into the
-`hero_health.dispense_as_needed` action in **Developer Tools → Actions**. Select the
-Hero connection, enter the pill quantity, and confirm the request.
+Enable as-needed dispensing for the medication in the Hero app. Home Assistant
+creates a **Dispense 1 pill** button on the Hero device page for each loaded
+medication with an ID and a positive as-needed allowance in Hero's inventory.
+The button label shows the medication and slot. Verify the label before pressing
+it. Pressing the button as an administrator requests one pill.
 
-The action uses a fresh inventory snapshot and requires Hero to approve the
-medication and quantity in preflight. Use the Hero app or dispenser when the slot
-has no medication ID or Hero requires a dispense passcode.
+To enter a different quantity, find the medication's slot sensor in **Developer
+Tools → States** and copy its `hero_pill_id` attribute into
+`hero_health.dispense_as_needed` in **Developer Tools → Actions**. Select the Hero
+connection, enter the quantity, and confirm the request.
+
+Both controls use a fresh inventory snapshot and require Hero to approve the
+medication and quantity in preflight. When a medication is removed or Hero
+disables its as-needed allowance, its button becomes unavailable. Use the Hero
+app or dispenser when the slot has no medication ID or Hero requires a dispense
+passcode.
 
 If Hero fails to confirm completion after the start request, Home Assistant holds
 remote dispensing for that connection. Check the dispenser and verify the outcome
@@ -85,6 +92,7 @@ Home Assistant's recorder stores entity state changes over time. To protect sens
 
 - Detailed medication attributes (such as pill types, exact counts, medication IDs, and schedule details) are marked unrecorded (`_unrecorded_attributes`), excluding them from Recorder history attributes.
 - Individual slot sensors (`sensor.hero_health_slot_<n>`) expose the current medication name (or "Empty") as their entity state for dashboard visibility. Home Assistant Recorder may store these state strings in database history and backups.
+- As-needed button labels display medication names. Their generated entity IDs use the slot number, and the labels are excluded from Recorder history attributes.
 - Users who wish to keep medication names out of database history entirely can disable individual slot sensor entities in Home Assistant, or exclude them from database history in `configuration.yaml` via Recorder settings:
   ```yaml
   recorder:

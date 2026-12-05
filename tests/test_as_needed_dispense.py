@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import voluptuous as vol
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.components.button import DATA_COMPONENT as BUTTON_COMPONENT
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import (
@@ -14,6 +15,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
     Unauthorized,
 )
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -26,6 +28,9 @@ from custom_components.hero_health.api.exceptions import (
     HeroDispenseOutcomeUnknown,
 )
 from custom_components.hero_health.binary_sensor import DispenseAvailableSensor
+from custom_components.hero_health.button import (
+    async_setup_entry as async_setup_buttons,
+)
 from custom_components.hero_health.const import (
     DOMAIN,
     SERVICE_ACKNOWLEDGE_AS_NEEDED_DISPENSE,
@@ -258,3 +263,78 @@ async def test_as_needed_journal_write_failure_blocks_start(as_needed, write_err
         await as_needed.call()
     assert exc.value.translation_key == "dispense_journal_unavailable"
     started.assert_not_called()
+
+
+@pytest.fixture
+async def as_needed_button(hass, as_needed):
+    coordinator = as_needed.coordinator
+    coordinator.data["medications"][0].update(max_doses=2, name="Example A")
+    coordinator.async_add_listener = Mock(return_value=lambda: None)
+    coordinator.device_info = {"identifiers": {(DOMAIN, "fake")}}
+    assert await async_setup_component(hass, "button", {})
+    component = hass.data[BUTTON_COMPONENT]
+    entities = []
+    await async_setup_buttons(hass, coordinator.entry, entities.extend)
+    await component.async_add_entities(entities)
+    state = next(
+        state
+        for state in hass.states.async_all("button")
+        if state.entity_id.endswith("dispense_as_needed_slot_1")
+    )
+
+    async def press(context=as_needed.context):
+        await hass.services.async_call(
+            "button",
+            "press",
+            {"entity_id": state.entity_id},
+            blocking=True,
+            context=context,
+        )
+
+    yield press
+    for entity in entities:
+        await component.async_remove_entity(entity.entity_id)
+    coordinator.entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_as_needed_button_press_uses_admin_guard_and_requests_one_pill(
+    hass, as_needed, as_needed_button
+):
+    user = await hass.auth.async_create_user("Regular", group_ids=[GROUP_ID_USER])
+    with pytest.raises(Unauthorized):
+        await as_needed_button(Context(user_id=user.id))
+    as_needed.client.dispense_as_needed.assert_not_awaited()
+
+    async def dispense(pill_id, quantity, *, on_start_sent):
+        assert (pill_id, quantity) == (123, 1)
+        await on_start_sent()
+        assert as_needed.session.as_needed_dispense_pending
+
+    as_needed.client.dispense_as_needed.side_effect = dispense
+    await as_needed_button()
+    as_needed.client.dispense_as_needed.assert_awaited_once()
+
+
+async def test_as_needed_button_does_not_queue_while_busy(as_needed, as_needed_button):
+    async with as_needed.coordinator.dispense_lock:
+        with pytest.raises(ServiceValidationError) as exc:
+            await as_needed_button()
+    assert exc.value.translation_key == "dispense_in_progress"
+    as_needed.client.dispense_as_needed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"max_doses": 0}, {"hero_pill_id": 456}, {"name": "Example B"}, {"slot": 2}],
+)
+async def test_as_needed_button_rejects_stale_inventory(
+    as_needed, as_needed_button, change
+):
+    async def refresh():
+        as_needed.coordinator.data["medications"][0].update(change)
+
+    as_needed.coordinator.async_refresh.side_effect = refresh
+    with pytest.raises(ServiceValidationError) as exc:
+        await as_needed_button()
+    assert exc.value.translation_key == "as_needed_medication_unavailable"
+    as_needed.client.dispense_as_needed.assert_not_awaited()

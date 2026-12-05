@@ -7,13 +7,21 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import ATTR_FRIENDLY_NAME
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, SERVICE_DISPENSE
-from .dispense import DispenseEligibility, evaluate_dispense_eligibility
+from .const import ATTR_HERO_PILL_ID, DOMAIN, SERVICE_DISPENSE
+from .dispense import (
+    DispenseEligibility,
+    evaluate_dispense_eligibility,
+    find_loaded_pill,
+    has_unknown_scheduled_dispense,
+    hero_pill_id_text,
+    is_as_needed_enabled,
+)
 from .entity import HeroEntity
 
 if TYPE_CHECKING:
@@ -28,9 +36,105 @@ async def async_setup_entry(
     entry: HeroHealthConfigEntry,
     add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the safety-gated dispense button."""
+    """Set up the scheduled button and discover as-needed medication buttons."""
     coordinator = entry.runtime_data.coordinator
     add_entities([DispenseScheduledDoseButton(coordinator)])
+    discovered: set[str] = set()
+
+    @callback
+    def add_as_needed_buttons() -> None:
+        medications = (coordinator.data or {}).get("medications")
+        if not coordinator.last_update_success or not isinstance(medications, list):
+            return
+        buttons = []
+        for pill in medications:
+            if not isinstance(pill, dict) or not is_as_needed_enabled(pill):
+                continue
+            pill_id = hero_pill_id_text(pill.get(ATTR_HERO_PILL_ID))
+            if pill_id is None or pill_id in discovered:
+                continue
+            if find_loaded_pill(medications, pill_id) is None:
+                continue
+            discovered.add(pill_id)
+            buttons.append(DispenseAsNeededButton(coordinator, pill_id, pill))
+        if buttons:
+            add_entities(buttons)
+
+    add_as_needed_buttons()
+    entry.async_on_unload(coordinator.async_add_listener(add_as_needed_buttons))
+
+
+class DispenseAsNeededButton(HeroEntity, ButtonEntity):
+    """Request one pill of a specific as-needed medication."""
+
+    _attr_translation_key = "dispense_as_needed"
+    _attr_icon = "mdi:pill"
+    _unrecorded_attributes = frozenset({ATTR_FRIENDLY_NAME})
+
+    def __init__(
+        self, coordinator: HeroCoordinator, pill_id: str, pill: dict[str, Any]
+    ) -> None:
+        super().__init__(coordinator, f"dispense_as_needed_{pill_id}")
+        self._pill_id = pill_id
+        self._initial_slot = pill["slot"]
+        self._attr_translation_placeholders = {}
+        self._update_labels(pill)
+
+    @property
+    def suggested_object_id(self) -> str:
+        """Keep medication names out of automatically generated entity IDs."""
+        return f"dispense_as_needed_slot_{self._initial_slot}"
+
+    @property
+    def _pill(self) -> dict[str, Any] | None:
+        medications = (self.coordinator.data or {}).get("medications")
+        return find_loaded_pill(medications, self._pill_id)
+
+    @property
+    def available(self) -> bool:
+        if not super().available or (pill := self._pill) is None:
+            return False
+        session = self.coordinator.session
+        return (
+            is_as_needed_enabled(pill)
+            and not session.as_needed_dispense_pending
+            and not has_unknown_scheduled_dispense(session.dispense_journal)
+        )
+
+    def _update_labels(self, pill: dict[str, Any]) -> None:
+        medication = pill.get("name")
+        self._selection = (medication, pill["slot"])
+        labels = {
+            "medication": (
+                medication
+                if isinstance(medication, str) and medication
+                else "medication"
+            ),
+            "slot": str(pill["slot"]),
+        }
+        if labels != self._attr_translation_placeholders:
+            self._attr_translation_placeholders.update(labels)
+            self.__dict__.pop("name", None)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if (pill := self._pill) is not None:
+            self._update_labels(pill)
+        super()._handle_coordinator_update()
+
+    async def async_press(self) -> None:
+        """Treat a press of the labeled one-pill button as confirmation."""
+        from . import async_dispense_as_needed
+
+        await async_dispense_as_needed(
+            self.hass,
+            self.coordinator.entry.entry_id,
+            self._pill_id,
+            1,
+            context=self._context,
+            confirm=True,
+            button_selection=self._selection,
+        )
 
 
 class DispenseScheduledDoseButton(HeroEntity, ButtonEntity):

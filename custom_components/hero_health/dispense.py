@@ -120,8 +120,8 @@ def hero_pill_id_text(value: Any) -> str | None:
     return None
 
 
-def find_as_needed_pill_id(medications: Any, requested: Any) -> str | int | None:
-    """Resolve an exact, unambiguous ID and preserve Hero's original JSON type."""
+def find_loaded_pill(medications: Any, requested: Any) -> dict[str, Any] | None:
+    """Resolve an exact medication ID in a unique physical slot."""
     requested_id = hero_pill_id_text(requested)
     if requested_id is None or not isinstance(medications, list):
         return None
@@ -142,4 +142,19 @@ def find_as_needed_pill_id(medications: Any, requested: Any) -> str | int | None
         != 1
     ):
         return None
-    return pill[ATTR_HERO_PILL_ID]
+    return pill
+
+
+def is_as_needed_enabled(pill: dict[str, Any]) -> bool:
+    """Check whether Hero's inventory reports an as-needed pill allowance."""
+    max_doses = pill.get("max_doses")
+    return (
+        pill.get("stored_in_hero", True) is True
+        and type(max_doses) is int
+        and max_doses > 0
+    )
+
+
+def has_unknown_scheduled_dispense(journal: Mapping[str, Any]) -> bool:
+    """Check whether the scheduled-dose journal has an unresolved start."""
+    return any(record.get("status") == "outcome_unknown" for record in journal.values())

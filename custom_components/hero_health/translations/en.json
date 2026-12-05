@@ -113,6 +113,9 @@
     "button": {
       "dispense_scheduled_dose": {
         "name": "Dispense scheduled dose"
+      },
+      "dispense_as_needed": {
+        "name": "Dispense 1 pill of {medication} (slot {slot})"
       }
     },
     "event": {
@@ -224,7 +227,10 @@
       "message": "Explicit confirmation is required for this action."
     },
     "as_needed_medication_unavailable": {
-      "message": "The requested Hero medication could not be identified in the dispenser. Check the medication's slot sensor and refresh the integration."
+      "message": "The requested medication is unavailable for as-needed dispensing. Check its slot and as-needed settings in the Hero app."
+    },
+    "dispense_in_progress": {
+      "message": "A Hero dispense action is already in progress. Check its result before pressing the button again."
     },
     "as_needed_dispense_rejected": {
       "message": "Hero could not approve the as-needed dispense. Check the medication's dispense settings and dispenser status in the Hero app."

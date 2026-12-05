@@ -39,7 +39,12 @@ from .const import (
     HeroHealthRuntimeData,
 )
 from .coordinator import HeroCoordinator
-from .dispense import evaluate_dispense_eligibility, find_as_needed_pill_id
+from .dispense import (
+    evaluate_dispense_eligibility,
+    find_loaded_pill,
+    has_unknown_scheduled_dispense,
+    is_as_needed_enabled,
+)
 from .session import HeroDispenseJournalError, HeroSession
 
 type HeroHealthConfigEntry = ConfigEntry[HeroHealthRuntimeData]
@@ -209,8 +214,8 @@ def _validate_quantity(value: object) -> int:
     return value
 
 
-def _require_confirmation(call: ServiceCall) -> None:
-    if call.data[ATTR_CONFIRM] is not True:
+def _require_confirmation(confirm: bool) -> None:
+    if confirm is not True:
         raise ServiceValidationError(
             "Explicit confirmation is required for this action",
             translation_domain=DOMAIN,
@@ -247,10 +252,38 @@ def _dispense_journal_unavailable() -> HomeAssistantError:
 
 
 async def _async_dispense_as_needed(hass: HomeAssistant, call: ServiceCall) -> None:
-    await _async_enforce_admin_authorization(hass, call.context)
-    _require_confirmation(call)
-    coordinator = _coordinator_for_call(hass, call)
-    request_id = call.context.id
+    await async_dispense_as_needed(
+        hass,
+        call.data[HA_ATTR_CONFIG_ENTRY_ID],
+        call.data[ATTR_HERO_PILL_ID],
+        call.data[ATTR_QUANTITY],
+        context=call.context,
+        confirm=call.data[ATTR_CONFIRM],
+    )
+
+
+async def async_dispense_as_needed(
+    hass: HomeAssistant,
+    entry_id: str | None,
+    requested_pill_id: str | int,
+    quantity: int,
+    *,
+    context: Context | None,
+    confirm: bool,
+    button_selection: tuple[str | None, int] | None = None,
+) -> None:
+    """Apply the same dispense safeguards to service calls and button presses."""
+    await _async_enforce_admin_authorization(hass, context)
+    _require_confirmation(confirm)
+    assert context is not None
+    request_id = context.id
+    coordinator = _coordinator_for_entry_id(hass, entry_id)
+    if button_selection is not None and coordinator.dispense_lock.locked():
+        raise ServiceValidationError(
+            "A Hero dispense action is already in progress",
+            translation_domain=DOMAIN,
+            translation_key="dispense_in_progress",
+        )
     async with coordinator.dispense_lock:
         session = coordinator.session
         if reason := session.as_needed_dispense_block_reason(request_id):
@@ -262,29 +295,30 @@ async def _async_dispense_as_needed(hass: HomeAssistant, call: ServiceCall) -> N
                 translation_key=reason,
             )
         await _async_refresh_for_dispense(coordinator)
-        if any(
-            record.get("status") == "outcome_unknown"
-            for record in session.dispense_journal.values()
-        ):
+        if has_unknown_scheduled_dispense(session.dispense_journal):
             raise ServiceValidationError(
                 "The outcome of a scheduled dispense is unknown",
                 translation_domain=DOMAIN,
                 translation_key="dispense_outcome_unknown",
             )
-        pill_id = find_as_needed_pill_id(
-            coordinator.data.get("medications"), call.data[ATTR_HERO_PILL_ID]
-        )
-        if pill_id is None:
+        pill = find_loaded_pill(coordinator.data.get("medications"), requested_pill_id)
+        if pill is None or (
+            button_selection is not None
+            and (
+                not is_as_needed_enabled(pill)
+                or (pill.get("name"), pill["slot"]) != button_selection
+            )
+        ):
             raise ServiceValidationError(
-                "The requested medication could not be identified in the dispenser",
+                "The requested medication is unavailable for as-needed dispensing",
                 translation_domain=DOMAIN,
                 translation_key="as_needed_medication_unavailable",
             )
         try:
             await session.async_execute(
                 lambda client: client.dispense_as_needed(
-                    pill_id,
-                    call.data[ATTR_QUANTITY],
+                    pill[ATTR_HERO_PILL_ID],
+                    quantity,
                     on_start_sent=lambda: (
                         session.async_mark_as_needed_dispense_start_sent(request_id)
                     ),
@@ -330,7 +364,7 @@ async def _async_acknowledge_as_needed_dispense(
     hass: HomeAssistant, call: ServiceCall
 ) -> None:
     await _async_enforce_admin_authorization(hass, call.context)
-    _require_confirmation(call)
+    _require_confirmation(call.data[ATTR_CONFIRM])
     coordinator = _coordinator_for_call(hass, call)
     async with coordinator.dispense_lock:
         try:
