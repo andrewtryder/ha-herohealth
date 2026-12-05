@@ -1310,6 +1310,27 @@ async def test_unload_entry_preserves_runtime_data_when_platforms_fail_unload():
 
 
 @pytest.mark.asyncio
+async def test_unload_entry_waits_for_active_dispense():
+    session = FakeSession()
+    coordinator = FakeCoordinator(None, None, session)
+    entry = SimpleNamespace(
+        entry_id="entry",
+        runtime_data=SimpleNamespace(session=session, coordinator=coordinator),
+    )
+    hass = SimpleNamespace(config_entries=FakeEntries([entry]))
+
+    async with coordinator.dispense_lock:
+        unloading = asyncio.create_task(async_unload_entry(hass, entry))
+        await asyncio.sleep(0)
+        assert not unloading.done()
+        assert not session.closed
+
+    assert await unloading
+    assert entry.runtime_data is None
+    assert session.closed
+
+
+@pytest.mark.asyncio
 async def test_coordinator_for_entry_id_rejects_unloaded_entry():
     from homeassistant.config_entries import ConfigEntryState
 

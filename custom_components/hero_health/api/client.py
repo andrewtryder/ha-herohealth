@@ -13,6 +13,7 @@ import aiohttp
 
 from .exceptions import (
     HeroApiError,
+    HeroAsNeededDispenseDenied,
     HeroAuthenticationError,
     HeroConnectionError,
     HeroDispenseError,
@@ -172,6 +173,83 @@ class HeroCloudClient:
         completion_timeout_seconds: float,
         on_start_sent: Callable[[], Awaitable[None]] | None,
     ) -> dict[str, Any]:
+        return await self._async_dispense_websocket(
+            timeout_seconds,
+            completion_timeout_seconds,
+            on_start_sent,
+            preflight_payload={
+                "type": "scheduled_dose",
+                "account_id": self.account_id,
+                "scheduled_datetime": scheduled_datetime,
+            },
+            start_payload={
+                "dispense_type": "scheduled_dose",
+                "account_id": self.account_id,
+                "scheduled_datetime": scheduled_datetime,
+            },
+            correlation_fields={
+                "account_id": self.account_id,
+                "scheduled_datetime": scheduled_datetime,
+            },
+        )
+
+    async def dispense_as_needed(
+        self,
+        hero_pill_id: str | int,
+        qty: int,
+        timeout_seconds: float = 30,
+        completion_timeout_seconds: float = 120,
+        on_start_sent: Callable[[], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Dispense an as-needed quantity only after a safe preflight response."""
+        if type(qty) is not int or qty <= 0:
+            raise HeroDispenseError("As-needed quantity must be a positive integer")
+        if isinstance(hero_pill_id, bool) or not isinstance(hero_pill_id, (str, int)):
+            raise HeroDispenseError("As-needed dispense requires a pill ID")
+        if (isinstance(hero_pill_id, str) and not hero_pill_id.strip()) or (
+            isinstance(hero_pill_id, int) and hero_pill_id <= 0
+        ):
+            raise HeroDispenseError("As-needed dispense requires a pill ID")
+        if not self.account_id:
+            raise HeroDispenseError("As-needed dispense requires an account ID")
+
+        async with self._dispense_lock:
+            return await self._async_dispense_websocket(
+                timeout_seconds,
+                completion_timeout_seconds,
+                on_start_sent,
+                preflight_payload={
+                    "type": "unscheduled_dose",
+                    "account_id": self.account_id,
+                    "hero_pill_id": hero_pill_id,
+                },
+                start_payload={
+                    "dispense_type": "unscheduled_dose",
+                    "account_id": self.account_id,
+                    "hero_pill_id": hero_pill_id,
+                    "qty": qty,
+                    "passcode": None,
+                },
+                correlation_fields={
+                    "type": "unscheduled_dose",
+                    "dispense_type": "unscheduled_dose",
+                    "account_id": self.account_id,
+                    "hero_pill_id": hero_pill_id,
+                },
+                as_needed_qty=qty,
+            )
+
+    async def _async_dispense_websocket(
+        self,
+        timeout_seconds: float,
+        completion_timeout_seconds: float,
+        on_start_sent: Callable[[], Awaitable[None]] | None,
+        *,
+        preflight_payload: dict[str, Any],
+        start_payload: dict[str, Any],
+        correlation_fields: dict[str, Any],
+        as_needed_qty: int | None = None,
+    ) -> dict[str, Any]:
         headers = self._headers()
         phase = DispensePhase.AUTHORIZING
         start_sent = False
@@ -244,11 +322,7 @@ class HeroCloudClient:
                             await ws.send_json(
                                 {
                                     "type": "dispense_frontend_preflight_check",
-                                    "payload": {
-                                        "type": "scheduled_dose",
-                                        "account_id": self.account_id,
-                                        "scheduled_datetime": scheduled_datetime,
-                                    },
+                                    "payload": preflight_payload,
                                 }
                             )
                         elif kind == "dispense_frontend_preflight_status":
@@ -257,28 +331,35 @@ class HeroCloudClient:
                                     "Unexpected preflight status in phase "
                                     f"{phase.value}"
                                 )
-                            # Correlate account and scheduled datetime if supplied
-                            if (
-                                body.get("account_id")
-                                and self.account_id
-                                and str(body.get("account_id")) != str(self.account_id)
-                            ):
-                                raise HeroDispenseError(
-                                    "Preflight check account ID mismatch"
+                            if as_needed_qty is not None:
+                                self._check_as_needed_correlations(
+                                    body, correlation_fields, "Preflight check"
                                 )
-                            if body.get("scheduled_datetime") and str(
-                                body.get("scheduled_datetime")
-                            ) != str(scheduled_datetime):
-                                raise HeroDispenseError(
-                                    "Preflight check scheduled datetime mismatch"
-                                )
-                            if (
-                                body.get("status") is not True
-                                and body.get("can_dispense") is not True
-                            ):
-                                raise HeroDispenseError(
-                                    "Hero preflight check rejected dispensing"
-                                )
+                                self._validate_as_needed_preflight(body, as_needed_qty)
+                            else:
+                                # Correlate account and scheduled datetime if supplied.
+                                if (
+                                    body.get("account_id")
+                                    and self.account_id
+                                    and str(body.get("account_id"))
+                                    != str(self.account_id)
+                                ):
+                                    raise HeroDispenseError(
+                                        "Preflight check account ID mismatch"
+                                    )
+                                if body.get("scheduled_datetime") and str(
+                                    body.get("scheduled_datetime")
+                                ) != str(correlation_fields["scheduled_datetime"]):
+                                    raise HeroDispenseError(
+                                        "Preflight check scheduled datetime mismatch"
+                                    )
+                                if (
+                                    body.get("status") is not True
+                                    and body.get("can_dispense") is not True
+                                ):
+                                    raise HeroDispenseError(
+                                        "Hero preflight check rejected dispensing"
+                                    )
                             # A failed send may still have reached Hero. Persist
                             # first so an interruption can never permit a retry.
                             if on_start_sent:
@@ -288,11 +369,7 @@ class HeroCloudClient:
                             await ws.send_json(
                                 {
                                     "type": "dispense_frontend_start",
-                                    "payload": {
-                                        "dispense_type": "scheduled_dose",
-                                        "account_id": self.account_id,
-                                        "scheduled_datetime": scheduled_datetime,
-                                    },
+                                    "payload": start_payload,
                                 }
                             )
                         elif kind == "dispense_frontend_started":
@@ -301,7 +378,15 @@ class HeroCloudClient:
                                     "Unexpected dispense started event in phase "
                                     f"{phase.value}"
                                 )
-                            if (
+                            if as_needed_qty is not None:
+                                self._check_as_needed_correlations(
+                                    body, correlation_fields, "Dispense started"
+                                )
+                                if "status" in body and body["status"] is not True:
+                                    raise HeroDispenseError(
+                                        "Hero reported dispense failure"
+                                    )
+                            elif (
                                 body.get("account_id")
                                 and self.account_id
                                 and str(body.get("account_id")) != str(self.account_id)
@@ -326,20 +411,26 @@ class HeroCloudClient:
                                     "Unexpected dispense completion in phase "
                                     f"{phase.value}"
                                 )
-                            if (
-                                body.get("account_id")
-                                and self.account_id
-                                and str(body.get("account_id")) != str(self.account_id)
-                            ):
-                                raise HeroDispenseError(
-                                    "Dispense completed account ID mismatch"
+                            if as_needed_qty is not None:
+                                self._check_as_needed_correlations(
+                                    body, correlation_fields, "Dispense completed"
                                 )
-                            if body.get("scheduled_datetime") and str(
-                                body.get("scheduled_datetime")
-                            ) != str(scheduled_datetime):
-                                raise HeroDispenseError(
-                                    "Dispense completed scheduled datetime mismatch"
-                                )
+                            else:
+                                if (
+                                    body.get("account_id")
+                                    and self.account_id
+                                    and str(body.get("account_id"))
+                                    != str(self.account_id)
+                                ):
+                                    raise HeroDispenseError(
+                                        "Dispense completed account ID mismatch"
+                                    )
+                                if body.get("scheduled_datetime") and str(
+                                    body.get("scheduled_datetime")
+                                ) != str(correlation_fields["scheduled_datetime"]):
+                                    raise HeroDispenseError(
+                                        "Dispense completed scheduled datetime mismatch"
+                                    )
                             if body.get("status") is not True:
                                 raise HeroDispenseError(
                                     "Hero reported dispense failure"
@@ -376,3 +467,46 @@ class HeroCloudClient:
                     "Hero connection closed after dispense started"
                 ) from err
             raise HeroConnectionError("Unable to connect to Hero dispenser") from err
+
+    @staticmethod
+    def _check_as_needed_correlations(
+        body: dict[str, Any], expected_fields: dict[str, Any], stage: str
+    ) -> None:
+        labels = {
+            "type": "dispense type",
+            "dispense_type": "dispense type",
+            "account_id": "account ID",
+            "hero_pill_id": "pill ID",
+        }
+        for field, expected in expected_fields.items():
+            if field in body and str(body[field]) != str(expected):
+                raise HeroDispenseError(f"{stage} {labels[field]} mismatch")
+
+    @staticmethod
+    def _validate_as_needed_preflight(body: dict[str, Any], qty: int) -> None:
+        if body.get("required_passcode") is True:
+            raise HeroAsNeededDispenseDenied(
+                "as_needed_passcode_required",
+                "Hero requires a passcode for this as-needed dispense",
+            )
+        if body.get("required_passcode") is not False:
+            raise HeroAsNeededDispenseDenied(
+                "as_needed_preflight_unverified",
+                "Hero as-needed preflight omitted a verified passcode requirement",
+            )
+        if body.get("status") is not True:
+            raise HeroAsNeededDispenseDenied(
+                "as_needed_preflight_unverified",
+                "Hero as-needed preflight did not explicitly approve dispensing",
+            )
+        max_qty = body.get("max_unscheduled_qty")
+        if type(max_qty) is not int or max_qty <= 0:
+            raise HeroAsNeededDispenseDenied(
+                "as_needed_preflight_unverified",
+                "Hero as-needed preflight did not provide a safe quantity limit",
+            )
+        if qty > max_qty:
+            raise HeroAsNeededDispenseDenied(
+                "as_needed_quantity_exceeds_max",
+                "Requested as-needed quantity exceeds Hero's allowed maximum",
+            )

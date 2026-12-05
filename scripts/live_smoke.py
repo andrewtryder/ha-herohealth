@@ -93,6 +93,7 @@ SAFE_SCHEMA_KEYS = frozenset(
     {
         "config",
         "pills",
+        "hero_pill_id",
         "dates",
         "times",
         "doses",

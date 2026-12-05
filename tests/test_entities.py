@@ -151,6 +151,16 @@ def test_unique_id_stability_across_recreated_config_entry():
     assert fallback_entity.unique_id == "fallback_entry_test_key"
 
 
+def test_slot_sensor_exposes_reported_medication_id_without_recording_it():
+    coordinator = FakeCoordinator()
+    medication = coordinator.data["medications"][0]
+    slot = SlotSensor(coordinator, medication["slot"])
+    assert "hero_pill_id" not in slot.extra_state_attributes
+    medication["hero_pill_id"] = 123
+    assert slot.extra_state_attributes["hero_pill_id"] == "123"
+    assert "hero_pill_id" in slot._unrecorded_attributes
+
+
 @pytest.mark.asyncio
 async def test_platform_creates_expected_sensor_entities():
     coordinator = FakeCoordinator()

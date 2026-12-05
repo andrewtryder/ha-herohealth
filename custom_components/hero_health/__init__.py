@@ -18,25 +18,37 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from .api.exceptions import (
+    HeroAsNeededDispenseDenied,
     HeroAuthenticationError,
     HeroConnectionError,
+    HeroDispenseError,
     HeroDispenseOutcomeUnknown,
     HeroError,
 )
 from .const import (
+    ATTR_CONFIRM,
+    ATTR_HERO_PILL_ID,
+    ATTR_QUANTITY,
     ATTR_SCHEDULED_DATETIME,
     DOMAIN,
     PLATFORMS,
+    SERVICE_ACKNOWLEDGE_AS_NEEDED_DISPENSE,
     SERVICE_DISPENSE,
+    SERVICE_DISPENSE_AS_NEEDED,
     SERVICE_REFRESH,
     HeroHealthRuntimeData,
 )
 from .coordinator import HeroCoordinator
-from .dispense import evaluate_dispense_eligibility
-from .session import HeroSession
+from .dispense import evaluate_dispense_eligibility, find_as_needed_pill_id
+from .session import HeroDispenseJournalError, HeroSession
 
 type HeroHealthConfigEntry = ConfigEntry[HeroHealthRuntimeData]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+_AS_NEEDED_OUTCOME_UNKNOWN = "as_needed_dispense_outcome_unknown"
+_AS_NEEDED_OUTCOME_MESSAGE = (
+    "Hero did not confirm the as-needed dispense outcome. Check the dispenser "
+    "and acknowledge the outcome before dispensing again."
+)
 
 
 class HeroAdminRequired(Unauthorized):
@@ -87,6 +99,12 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
     async def handle_dispense(call: ServiceCall) -> None:
         await _async_dispense(hass, call)
 
+    async def handle_as_needed_dispense(call: ServiceCall) -> None:
+        await _async_dispense_as_needed(hass, call)
+
+    async def handle_acknowledge_as_needed_dispense(call: ServiceCall) -> None:
+        await _async_acknowledge_as_needed_dispense(hass, call)
+
     async_register_admin_service(
         hass,
         DOMAIN,
@@ -103,6 +121,32 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             {
                 vol.Required(HA_ATTR_CONFIG_ENTRY_ID): cv.string,
                 vol.Optional(ATTR_SCHEDULED_DATETIME): cv.string,
+            }
+        ),
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_DISPENSE_AS_NEEDED,
+        handle_as_needed_dispense,
+        schema=vol.Schema(
+            {
+                vol.Required(HA_ATTR_CONFIG_ENTRY_ID): cv.string,
+                vol.Required(ATTR_HERO_PILL_ID): vol.Any(str, int),
+                vol.Required(ATTR_QUANTITY): _validate_quantity,
+                vol.Required(ATTR_CONFIRM): bool,
+            }
+        ),
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_ACKNOWLEDGE_AS_NEEDED_DISPENSE,
+        handle_acknowledge_as_needed_dispense,
+        schema=vol.Schema(
+            {
+                vol.Required(HA_ATTR_CONFIG_ENTRY_ID): cv.string,
+                vol.Required(ATTR_CONFIRM): bool,
             }
         ),
     )
@@ -159,6 +203,146 @@ async def _async_dispense(hass: HomeAssistant, call: ServiceCall) -> None:
     )
 
 
+def _validate_quantity(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise vol.Invalid("Quantity must be a positive whole number")
+    return value
+
+
+def _require_confirmation(call: ServiceCall) -> None:
+    if call.data[ATTR_CONFIRM] is not True:
+        raise ServiceValidationError(
+            "Explicit confirmation is required for this action",
+            translation_domain=DOMAIN,
+            translation_key="as_needed_confirmation_required",
+        )
+
+
+async def _async_refresh_for_dispense(coordinator: HeroCoordinator) -> None:
+    # Dispense actions must use a fresh snapshot, even during a debounced refresh.
+    await coordinator.async_refresh()
+    if not coordinator.last_update_success:
+        raise HomeAssistantError(
+            "Unable to confirm current Hero dose state; dispensing was not attempted",
+            translation_domain=DOMAIN,
+            translation_key="dose_state_unavailable",
+        )
+
+
+async def _async_refresh_after_dispense(coordinator: HeroCoordinator) -> None:
+    try:
+        await coordinator.async_request_refresh()
+    except Exception:
+        # A refresh error does not change the result of the dispense attempt.
+        pass
+
+
+def _dispense_journal_unavailable() -> HomeAssistantError:
+    return HomeAssistantError(
+        "Home Assistant could not save the dispense record. Check the dispenser "
+        "before trying again.",
+        translation_domain=DOMAIN,
+        translation_key="dispense_journal_unavailable",
+    )
+
+
+async def _async_dispense_as_needed(hass: HomeAssistant, call: ServiceCall) -> None:
+    await _async_enforce_admin_authorization(hass, call.context)
+    _require_confirmation(call)
+    coordinator = _coordinator_for_call(hass, call)
+    request_id = call.context.id
+    async with coordinator.dispense_lock:
+        session = coordinator.session
+        if reason := session.as_needed_dispense_block_reason(request_id):
+            raise ServiceValidationError(
+                _AS_NEEDED_OUTCOME_MESSAGE
+                if reason == _AS_NEEDED_OUTCOME_UNKNOWN
+                else "This as-needed dispense request has already been handled",
+                translation_domain=DOMAIN,
+                translation_key=reason,
+            )
+        await _async_refresh_for_dispense(coordinator)
+        if any(
+            record.get("status") == "outcome_unknown"
+            for record in session.dispense_journal.values()
+        ):
+            raise ServiceValidationError(
+                "The outcome of a scheduled dispense is unknown",
+                translation_domain=DOMAIN,
+                translation_key="dispense_outcome_unknown",
+            )
+        pill_id = find_as_needed_pill_id(
+            coordinator.data.get("medications"), call.data[ATTR_HERO_PILL_ID]
+        )
+        if pill_id is None:
+            raise ServiceValidationError(
+                "The requested medication could not be identified in the dispenser",
+                translation_domain=DOMAIN,
+                translation_key="as_needed_medication_unavailable",
+            )
+        try:
+            await session.async_execute(
+                lambda client: client.dispense_as_needed(
+                    pill_id,
+                    call.data[ATTR_QUANTITY],
+                    on_start_sent=lambda: (
+                        session.async_mark_as_needed_dispense_start_sent(request_id)
+                    ),
+                )
+            )
+            await session.async_complete_as_needed_dispense(request_id)
+        except HeroDispenseOutcomeUnknown as err:
+            await _async_refresh_after_dispense(coordinator)
+            raise HomeAssistantError(
+                _AS_NEEDED_OUTCOME_MESSAGE,
+                translation_domain=DOMAIN,
+                translation_key=_AS_NEEDED_OUTCOME_UNKNOWN,
+            ) from err
+        except HeroAsNeededDispenseDenied as err:
+            raise ServiceValidationError(
+                str(err), translation_domain=DOMAIN, translation_key=err.reason
+            ) from err
+        except HeroDispenseJournalError as err:
+            await _async_refresh_after_dispense(coordinator)
+            raise _dispense_journal_unavailable() from err
+        except HeroDispenseError as err:
+            raise ServiceValidationError(
+                "Hero could not approve the as-needed dispense",
+                translation_domain=DOMAIN,
+                translation_key="as_needed_dispense_rejected",
+            ) from err
+        except HeroConnectionError as err:
+            raise HomeAssistantError(
+                "Unable to connect to Hero during the action",
+                translation_domain=DOMAIN,
+                translation_key="connection_failure",
+            ) from err
+        except HeroAuthenticationError as err:
+            raise HomeAssistantError(
+                "Hero authentication is required",
+                translation_domain=DOMAIN,
+                translation_key="authentication_required",
+            ) from err
+        await _async_refresh_after_dispense(coordinator)
+
+
+async def _async_acknowledge_as_needed_dispense(
+    hass: HomeAssistant, call: ServiceCall
+) -> None:
+    await _async_enforce_admin_authorization(hass, call.context)
+    _require_confirmation(call)
+    coordinator = _coordinator_for_call(hass, call)
+    async with coordinator.dispense_lock:
+        try:
+            acknowledged = (
+                await coordinator.session.async_acknowledge_as_needed_dispense()
+            )
+        except HeroDispenseJournalError as err:
+            raise _dispense_journal_unavailable() from err
+        if acknowledged:
+            await _async_refresh_after_dispense(coordinator)
+
+
 async def async_dispense_dose(
     hass: HomeAssistant,
     entry_id: str | None,
@@ -168,15 +352,7 @@ async def async_dispense_dose(
     await _async_enforce_admin_authorization(hass, context)
     coordinator = _coordinator_for_entry_id(hass, entry_id)
     async with coordinator.dispense_lock:
-        # This action must never rely on a debounced refresh or stale snapshot.
-        await coordinator.async_refresh()
-        if not coordinator.last_update_success:
-            raise HomeAssistantError(
-                "Unable to confirm current Hero dose state; "
-                "dispensing was not attempted",
-                translation_domain=DOMAIN,
-                translation_key="dose_state_unavailable",
-            )
+        await _async_refresh_for_dispense(coordinator)
         session = getattr(coordinator, "session", None)
         device_tz = getattr(coordinator, "device_tz", None)
         if session and device_tz and session.device_tz is None:
@@ -188,8 +364,17 @@ async def async_dispense_dose(
             scheduled_datetime,
             journal=journal,
             device_tz=device_tz,
+            as_needed_dispense_pending=(
+                getattr(session, "as_needed_dispense_pending", False) is True
+            ),
         )
         if not evaluation.eligible or not evaluation.scheduled_datetime:
+            if evaluation.reason == _AS_NEEDED_OUTCOME_UNKNOWN:
+                raise ServiceValidationError(
+                    _AS_NEEDED_OUTCOME_MESSAGE,
+                    translation_domain=DOMAIN,
+                    translation_key=_AS_NEEDED_OUTCOME_UNKNOWN,
+                )
             if evaluation.reason in (
                 "duplicate_recent_dose",
                 "dispense_outcome_unknown",
@@ -229,10 +414,7 @@ async def async_dispense_dose(
                 )
             )
         except HeroDispenseOutcomeUnknown as err:
-            try:
-                await coordinator.async_request_refresh()
-            except Exception:
-                pass
+            await _async_refresh_after_dispense(coordinator)
             raise HomeAssistantError(
                 "Hero may have started dispensing but did not confirm completion; "
                 "do not retry this dose automatically",
@@ -252,10 +434,7 @@ async def async_dispense_dose(
                 translation_key="authentication_required",
             ) from err
         await coordinator.session.async_save_dispense_id(selected)
-        try:
-            await coordinator.async_request_refresh()
-        except Exception:
-            pass
+        await _async_refresh_after_dispense(coordinator)
 
 
 def _coordinator_for_entry_id(
@@ -308,6 +487,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeroHealthConfigEntry) 
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not ok:
         return False
-    await entry.runtime_data.session.async_close()
-    entry.runtime_data = None
+    runtime = entry.runtime_data
+    async with runtime.coordinator.dispense_lock:
+        await runtime.session.async_close()
+        entry.runtime_data = None
     return True

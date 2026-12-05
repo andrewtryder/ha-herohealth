@@ -109,14 +109,17 @@ def test_schema_lines_never_render_private_values_or_keys():
         live_smoke.schema_lines(
             {
                 "device": {"serial": "private-serial"},
+                "pills": [{"hero_pill_id": "private-pill-id"}],
                 "private-key": {"name": "private-med"},
             }
         )
     )
     assert "private-serial" not in report
     assert "private-med" not in report
+    assert "private-pill-id" not in report
     assert "private-key" not in report
     assert "device.serial: str" in report
+    assert "pills[].hero_pill_id: str" in report
 
 
 def test_schema_lines_inspect_all_list_entries():

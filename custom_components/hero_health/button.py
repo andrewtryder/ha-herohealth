@@ -59,6 +59,9 @@ class DispenseScheduledDoseButton(HeroEntity, ButtonEntity):
             dt_util.now(),
             journal=journal,
             device_tz=device_tz,
+            as_needed_dispense_pending=(
+                getattr(session, "as_needed_dispense_pending", False) is True
+            ),
         )
 
     @property

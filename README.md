@@ -16,7 +16,7 @@ See your Hero medication dispenser's status, scheduled doses, and medication inf
 
 ## What can I do with it?
 
-Monitor dispenser connectivity, upcoming and recent doses, missed doses, seven-day adherence, low-medication warnings, and information about medication slots. Use the sensors in dashboards or the [automation examples](docs/AUTOMATIONS.md). A separate, safety-gated button and administrator action can request a scheduled physical dispense; monitoring does not require using them.
+Monitor dispenser connectivity, upcoming and recent doses, missed doses, seven-day adherence, low-medication warnings, and information about medication slots. Use the sensors in dashboards or the [automation examples](docs/AUTOMATIONS.md). Safety-gated administrator actions can request scheduled and as-needed physical dispenses.
 
 ## Requirements and compatibility
 
@@ -59,13 +59,31 @@ The integration includes a safety-gated button entity (`button.hero_health_dispe
 - **Fail-Closed Ambiguity Handling**: If communication drops after a dispense start frame has been sent, the dose state is flagged as unknown and subsequent remote dispenses for that time are blocked until dispenser state is physically verified.
 - **Boundary Timers & Authoritative Refresh**: Availability sensors and buttons schedule local timers at window open/close boundaries and request a targeted Hero refresh at the scheduled dose time rather than relying on continuous cloud polling.
 
+### As-needed dispensing
+
+Enable as-needed dispensing for the medication in the Hero app. In Home Assistant,
+find its slot sensor in **Developer Tools → States** and verify the medication name.
+If Hero supplies a `hero_pill_id` attribute, copy it into the
+`hero_health.dispense_as_needed` action in **Developer Tools → Actions**. Select the
+Hero connection, enter the pill quantity, and confirm the request.
+
+The action uses a fresh inventory snapshot and requires Hero to approve the
+medication and quantity in preflight. Use the Hero app or dispenser when the slot
+has no medication ID or Hero requires a dispense passcode.
+
+If Hero fails to confirm completion after the start request, Home Assistant holds
+remote dispensing for that connection. Check the dispenser and verify the outcome
+before running `hero_health.acknowledge_as_needed_dispense` with confirmation.
+Acknowledgment clears the hold and retains the original request ID for duplicate
+protection.
+
 ---
 
 ## Privacy & Database Storage
 
 Home Assistant's recorder stores entity state changes over time. To protect sensitive medication information and keep your database performant:
 
-- Detailed medication attributes (such as pill types, exact counts, and schedule details) are marked unrecorded (`_unrecorded_attributes`), excluding them from Recorder history attributes.
+- Detailed medication attributes (such as pill types, exact counts, medication IDs, and schedule details) are marked unrecorded (`_unrecorded_attributes`), excluding them from Recorder history attributes.
 - Individual slot sensors (`sensor.hero_health_slot_<n>`) expose the current medication name (or "Empty") as their entity state for dashboard visibility. Home Assistant Recorder may store these state strings in database history and backups.
 - Users who wish to keep medication names out of database history entirely can disable individual slot sensor entities in Home Assistant, or exclude them from database history in `configuration.yaml` via Recorder settings:
   ```yaml

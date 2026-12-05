@@ -8,17 +8,31 @@ import pytest
 
 from custom_components.hero_health.api.models import HeroTokens
 from custom_components.hero_health.diagnostics import async_get_config_entry_diagnostics
-from custom_components.hero_health.session import HeroSession
+from custom_components.hero_health.session import (
+    AS_NEEDED_DISPENSE_ATTEMPT_RETENTION_SECONDS,
+    HeroDispenseJournalError,
+    HeroSession,
+    async_store_entry_tokens,
+)
 
 
 class FakeStore:
     def __init__(self, data=None):
         self.data = data or {}
+        self.fail_save = False
+        self.cancel_save = False
+        self.silent_save = False
 
     async def async_load(self):
         return self.data
 
     async def async_save(self, data):
+        if self.cancel_save:
+            raise asyncio.CancelledError
+        if self.fail_save:
+            raise OSError("fake storage unavailable")
+        if self.silent_save:
+            return
         self.data = data
 
 
@@ -35,6 +49,29 @@ class FakeAuth:
     async def login_with_password(self, _email, _password):
         self.logins += 1
         return HeroTokens("login-access", "login-refresh", 3600, 1)
+
+
+def _make_as_needed_session(store=None, identity=None, persist=True):
+    session = object.__new__(HeroSession)
+    session._persist = persist
+    session._tokens = HeroTokens("access", "refresh", 3600, time.time())
+    session._identity = identity or {
+        "email": "user@example.invalid",
+        "account_id": "account",
+    }
+    session.account_id = session._identity["account_id"]
+    session._email = session._identity["email"]
+    session._password = "test-password"
+    session._store = store or FakeStore()
+    session._state_lock = asyncio.Lock()
+    session._as_needed_state_lock = asyncio.Lock()
+    session._as_needed_dispense_attempts = {}
+    session._dispense_journal = {}
+    session._lock = asyncio.Lock()
+    session._http = SimpleNamespace()
+    session._auth = FakeAuth()
+    session.client = None
+    return session
 
 
 @pytest.mark.asyncio
@@ -73,6 +110,264 @@ async def test_dispense_ambiguity_persists_and_completion_clears_it():
     await session.async_save_dispense_id("scheduled")
     assert not await session.async_dispense_outcome_unknown("scheduled")
     assert "dispense_attempt" not in session._store.data
+
+
+@pytest.mark.asyncio
+async def test_as_needed_attempt_persists_across_reload_and_is_identity_scoped():
+    session = _make_as_needed_session()
+    request_id = "ha-context-request-id"
+
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+    saved_attempt = session._store.data["as_needed_dispense_attempts"][request_id]
+    assert set(saved_attempt) == {"status", "recorded_at"}
+    assert saved_attempt["status"] == "outcome_unknown"
+    assert session.as_needed_dispense_pending is True
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+    reloaded = _make_as_needed_session(store=session._store)
+    await reloaded.async_initialize()
+    assert reloaded.as_needed_dispense_pending is True
+    assert (
+        reloaded.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+    different_identity = _make_as_needed_session(
+        store=FakeStore(dict(session._store.data)),
+        identity={"email": "other@example.invalid", "account_id": "other"},
+    )
+    await different_identity.async_initialize()
+    assert different_identity.as_needed_dispense_pending is False
+    assert different_identity.as_needed_dispense_block_reason(request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_as_needed_acknowledgement_deduplicates_old_request():
+    session = _make_as_needed_session()
+    request_id = "ha-context-request-id"
+
+    assert await session.async_acknowledge_as_needed_dispense() is False
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+    assert session.as_needed_dispense_pending is True
+
+    assert await session.async_acknowledge_as_needed_dispense() is True
+    assert session.as_needed_dispense_pending is False
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "duplicate_as_needed_dispense"
+    )
+    acknowledged = session._store.data["as_needed_dispense_attempts"][request_id]
+    assert set(acknowledged) == {"status", "recorded_at"}
+    assert acknowledged["status"] == "acknowledged"
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_as_needed_dispense_start_sent(request_id)
+
+
+@pytest.mark.asyncio
+async def test_as_needed_completed_attempt_expires_after_48_hours(monkeypatch):
+    now = 2_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    session = _make_as_needed_session()
+    request_id = "ha-context-request-id"
+
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+    await session.async_complete_as_needed_dispense(request_id)
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "duplicate_as_needed_dispense"
+    )
+    assert AS_NEEDED_DISPENSE_ATTEMPT_RETENTION_SECONDS == 172800
+
+    monkeypatch.setattr(
+        time,
+        "time",
+        lambda: now + AS_NEEDED_DISPENSE_ATTEMPT_RETENTION_SECONDS,
+    )
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "duplicate_as_needed_dispense"
+    )
+    monkeypatch.setattr(
+        time,
+        "time",
+        lambda: now + AS_NEEDED_DISPENSE_ATTEMPT_RETENTION_SECONDS + 1,
+    )
+    assert session.as_needed_dispense_block_reason(request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_as_needed_unknown_never_expires_and_failed_saves_fail_closed(
+    monkeypatch,
+):
+    now = 2_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    unavailable_store = FakeStore()
+    unavailable_store.fail_save = True
+    session = _make_as_needed_session(store=unavailable_store)
+
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_as_needed_dispense_start_sent("not-sent")
+    assert session.as_needed_dispense_pending is False
+    assert "as_needed_dispense_attempts" not in unavailable_store.data
+
+    unavailable_store.fail_save = False
+    request_id = "ha-context-request-id"
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+    monkeypatch.setattr(time, "time", lambda: now + 10 * 365 * 86400)
+    assert session.as_needed_dispense_pending is True
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+    unavailable_store.fail_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_complete_as_needed_dispense(request_id)
+    assert session.as_needed_dispense_pending is True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_acknowledge_as_needed_dispense()
+    assert session.as_needed_dispense_pending is True
+
+
+@pytest.mark.asyncio
+async def test_as_needed_swallowed_write_is_rejected_by_readback(hass, monkeypatch):
+    from homeassistant.helpers.storage import Store, WriteError
+
+    store = Store[dict[str, object]](
+        hass, 1, "hero_health.test-prn-silent-write", atomic_writes=True
+    )
+    session = _make_as_needed_session(store=store)
+    session._hass = hass
+    session._entry_id = "test-prn-silent-write"
+    write_attempts = 0
+
+    async def fail_write(_data):
+        nonlocal write_attempts
+        write_attempts += 1
+        raise WriteError("simulated storage write failure")
+
+    monkeypatch.setattr(store, "_async_write_data", fail_write)
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_as_needed_dispense_start_sent("not-persisted")
+
+    assert write_attempts == 1
+    assert session.as_needed_dispense_pending is False
+    assert await store.async_load() is None
+
+
+@pytest.mark.asyncio
+async def test_as_needed_unverified_completion_and_ack_restore_pending():
+    store = FakeStore()
+    session = _make_as_needed_session(store=store)
+    request_id = "ha-context-request-id"
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+
+    store.silent_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_complete_as_needed_dispense(request_id)
+    assert session.as_needed_dispense_pending is True
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_acknowledge_as_needed_dispense()
+    assert session.as_needed_dispense_pending is True
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+
+@pytest.mark.asyncio
+async def test_as_needed_journal_survives_concurrent_token_store_update(
+    hass, monkeypatch
+):
+    from homeassistant.helpers.storage import Store
+
+    entry_id = "test-prn-token-race"
+    store = Store[dict[str, object]](
+        hass, 1, f"hero_health.{entry_id}", atomic_writes=True
+    )
+    session = _make_as_needed_session(store=store)
+    session._hass = hass
+    session._entry_id = entry_id
+
+    original_load = Store.async_load
+    token_store_loaded = asyncio.Event()
+    allow_token_save = asyncio.Event()
+
+    async def pause_token_store_load(other_store):
+        result = await original_load(other_store)
+        if other_store is not store:
+            token_store_loaded.set()
+            await allow_token_save.wait()
+        return result
+
+    monkeypatch.setattr(Store, "async_load", pause_token_store_load)
+    token_update = asyncio.create_task(
+        async_store_entry_tokens(
+            hass,
+            entry_id,
+            HeroTokens("new-access", "new-refresh", 3600, time.time()),
+            "user@example.invalid",
+            "account",
+        )
+    )
+    await asyncio.wait_for(token_store_loaded.wait(), timeout=2)
+
+    prn_start = asyncio.create_task(
+        session.async_mark_as_needed_dispense_start_sent("ha-context-request-id")
+    )
+    await asyncio.sleep(0)
+    allow_token_save.set()
+    await asyncio.gather(token_update, prn_start)
+
+    saved = await store.async_load()
+    assert saved["tokens"]["access_token"] == "new-access"
+    assert (
+        saved["as_needed_dispense_attempts"]["ha-context-request-id"]["status"]
+        == "outcome_unknown"
+    )
+
+
+@pytest.mark.asyncio
+async def test_as_needed_acknowledgement_cancellation_restores_unknown():
+    store = FakeStore()
+    session = _make_as_needed_session(store=store)
+    request_id = "ha-context-request-id"
+    await session.async_mark_as_needed_dispense_start_sent(request_id)
+
+    store.cancel_save = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.async_acknowledge_as_needed_dispense()
+    assert session.as_needed_dispense_pending is True
+    assert (
+        session.as_needed_dispense_block_reason(request_id)
+        == "as_needed_dispense_outcome_unknown"
+    )
+
+
+@pytest.mark.asyncio
+async def test_as_needed_malformed_saved_status_is_ignored():
+    identity = {"email": "user@example.invalid", "account_id": "account"}
+    store = FakeStore(
+        {
+            "identity": identity,
+            "tokens": HeroTokens("access", "refresh", 3600, time.time()).as_dict(),
+            "as_needed_dispense_attempts": {
+                "corrupt": {"status": ["outcome_unknown"], "recorded_at": 1}
+            },
+        }
+    )
+    session = _make_as_needed_session(store=store, identity=identity)
+
+    await session.async_initialize()
+    assert session.as_needed_dispense_pending is False
 
 
 @pytest.mark.asyncio
@@ -253,6 +548,8 @@ async def test_session_non_persist_paths():
     assert await session.async_last_dispense_id() is None
     await session.async_mark_dispense_start_sent("dose-2")
     assert await session.async_dispense_outcome_unknown("dose-2") is False
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_as_needed_dispense_start_sent("request-id")
 
     await session.async_close()
     mock_http.detach.assert_called_once()

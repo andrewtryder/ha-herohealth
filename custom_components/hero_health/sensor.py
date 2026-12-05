@@ -15,6 +15,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from .const import ATTR_HERO_PILL_ID
+from .dispense import hero_pill_id_text
 from .dose_events import dose_event_attributes, latest_taken_event
 from .entity import HeroEntity, parse_hero_datetime
 from .schedule import next_recurring_schedule, resolve_schedule_timezone
@@ -160,7 +162,14 @@ class MetricSensor(HeroEntity, SensorEntity):
 class SlotSensor(HeroEntity, SensorEntity):
     _attr_translation_key = "slot"
     _unrecorded_attributes = frozenset(
-        {"pill_type", "level_enum", "level_calculated", "exact_count", "updated_at"}
+        {
+            ATTR_HERO_PILL_ID,
+            "pill_type",
+            "level_enum",
+            "level_calculated",
+            "exact_count",
+            "updated_at",
+        }
     )
 
     def __init__(self, c: HeroCoordinator, slot: int) -> None:
@@ -187,7 +196,7 @@ class SlotSensor(HeroEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         m = self._med
-        return {
+        attributes = {
             "pill_type": m.get("pill_type"),
             "level_enum": m.get("pill_level_enum"),
             "level_calculated": m.get("pill_level_calculated"),
@@ -195,6 +204,9 @@ class SlotSensor(HeroEntity, SensorEntity):
             "low": m.get("is_low"),
             "updated_at": m.get("updated_at"),
         }
+        if (pill_id := hero_pill_id_text(m.get(ATTR_HERO_PILL_ID))) is not None:
+            attributes[ATTR_HERO_PILL_ID] = pill_id
+        return attributes
 
 
 class LastDoseTakenSensor(HeroEntity, SensorEntity):

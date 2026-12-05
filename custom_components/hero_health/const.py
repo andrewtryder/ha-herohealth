@@ -18,9 +18,14 @@ CONF_ACCOUNT_ID = "account_id"
 CONF_EMAIL = HA_CONF_EMAIL
 CONF_PASSWORD = HA_CONF_PASSWORD
 SERVICE_DISPENSE = "dispense_scheduled_dose"
+SERVICE_DISPENSE_AS_NEEDED = "dispense_as_needed"
+SERVICE_ACKNOWLEDGE_AS_NEEDED_DISPENSE = "acknowledge_as_needed_dispense"
 SERVICE_REFRESH = "refresh"
 ATTR_SCHEDULED_DATETIME = "scheduled_datetime"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
+ATTR_HERO_PILL_ID = "hero_pill_id"
+ATTR_QUANTITY = "quantity"
+ATTR_CONFIRM = "confirm"
 DISPENSE_EARLY_WINDOW = timedelta(minutes=30)
 DISPENSE_LATE_WINDOW = timedelta(hours=6)
 EVENT_REAUTH = "hero_health_reauth_required"
