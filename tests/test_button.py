@@ -3,14 +3,18 @@
 import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import HassJob, HassJobType, is_callback
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.hero_health.button import DispenseScheduledDoseButton
+from custom_components.hero_health.button import (
+    DispenseAsNeededButton,
+    DispenseScheduledDoseButton,
+    async_setup_entry,
+)
 from custom_components.hero_health.const import DOMAIN, SERVICE_DISPENSE
 from custom_components.hero_health.coordinator import HeroCoordinator
 
@@ -22,9 +26,11 @@ class FakeCoordinator:
         self.last_update_success = True
         self.data = {"doses": {"dates": []}}
         self.eligibility_refreshes = 0
+        self.listeners = []
 
-    def async_add_listener(self, _listener, *_args):
-        return lambda: None
+    def async_add_listener(self, listener, *_args):
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
 
     def async_schedule_eligibility_refresh(self, _boundary):
         self.eligibility_refreshes += 1
@@ -89,14 +95,86 @@ async def test_dispense_button_delegates_to_guarded_service(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_button_setup_entry():
-    from custom_components.hero_health.button import async_setup_entry
-
     coordinator = FakeCoordinator()
-    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
+    entry = SimpleNamespace(
+        runtime_data=SimpleNamespace(coordinator=coordinator), async_on_unload=Mock()
+    )
     added = []
     await async_setup_entry(None, entry, added.extend)
     assert len(added) == 1
     assert isinstance(added[0], DispenseScheduledDoseButton)
+
+
+async def test_as_needed_buttons_follow_loaded_inventory():
+    coordinator = FakeCoordinator()
+    coordinator.session = SimpleNamespace(
+        as_needed_dispense_pending=False, dispense_journal={}
+    )
+    first = {"slot": 1, "hero_pill_id": 123, "max_doses": 2, "name": "Example A"}
+    second = {"slot": 2, "hero_pill_id": 456, "max_doses": 1, "name": "Example B"}
+    coordinator.data["medications"] = [
+        first,
+        second,
+        {"slot": 3, "hero_pill_id": 789, "max_doses": 0},
+        {"slot": 4, "max_doses": 3},
+        {"slot": 5, "hero_pill_id": 101, "max_doses": 3, "stored_in_hero": False},
+        {"slot": 6, "hero_pill_id": 102, "max_doses": True},
+        {"slot": 7, "hero_pill_id": 103},
+        {"slot": 8, "hero_pill_id": 104, "max_doses": 1},
+        {"slot": 8, "hero_pill_id": 105, "max_doses": 1},
+    ]
+    entry = SimpleNamespace(
+        runtime_data=SimpleNamespace(coordinator=coordinator), async_on_unload=Mock()
+    )
+    added = []
+    await async_setup_entry(None, entry, added.extend)
+    assert len(added) == 3
+    assert isinstance(added[0], DispenseScheduledDoseButton)
+    first_button, second_button = added[1:]
+    assert all(isinstance(button, DispenseAsNeededButton) for button in added[1:])
+    assert first_button.suggested_object_id == "dispense_as_needed_slot_1"
+    assert first_button.translation_placeholders == {
+        "medication": "Example A",
+        "slot": "1",
+    }
+    assert first_button.available and second_button.available
+
+    # A slot replacement creates a new entity. The old button remains bound to its ID.
+    replacement = {**first, "hero_pill_id": 124, "name": "Example C"}
+    coordinator.data["medications"] = [replacement, second]
+    coordinator.listeners[0]()
+    coordinator.listeners[0]()
+    assert len(added) == 4
+    assert first_button.unique_id != added[-1].unique_id
+    assert not first_button.available and added[-1].available
+
+    # Disabled medication and unresolved dispenses make buttons unavailable.
+    second["max_doses"] = 0
+    assert not second_button.available
+    coordinator.session.as_needed_dispense_pending = True
+    assert not added[-1].available
+    coordinator.session.as_needed_dispense_pending = False
+    coordinator.session.dispense_journal = {"time": {"status": "outcome_unknown"}}
+    assert not added[-1].available
+
+    entry.async_on_unload.call_args.args[0]()
+    assert not coordinator.listeners
+
+
+def test_as_needed_button_updates_its_label_if_medication_moves(monkeypatch):
+    coordinator = FakeCoordinator()
+    pill = {"slot": 1, "hero_pill_id": 123, "max_doses": 2, "name": "Example A"}
+    coordinator.data["medications"] = [pill]
+    button = DispenseAsNeededButton(coordinator, "123", pill)
+    monkeypatch.setattr(button, "async_write_ha_state", Mock())
+    unique_id = button.unique_id
+    pill.update(slot=2, name="Example Renamed")
+    button._handle_coordinator_update()
+    assert button.unique_id == unique_id
+    assert button.translation_placeholders == {
+        "medication": "Example Renamed",
+        "slot": "2",
+    }
 
 
 @pytest.mark.asyncio

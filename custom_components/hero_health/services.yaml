@@ -20,3 +20,40 @@ dispense_scheduled_dose:
       selector:
         config_entry:
           integration: hero_health
+dispense_as_needed:
+  name: Dispense as-needed medication
+  description: Request a confirmed, Hero-approved as-needed dispense for one loaded medication.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: hero_health
+    hero_pill_id:
+      required: true
+      selector:
+        text:
+    quantity:
+      required: true
+      selector:
+        number:
+          min: 1
+          step: 1
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean:
+acknowledge_as_needed_dispense:
+  name: Acknowledge as-needed dispense outcome
+  description: Clear the remote dispense hold after checking the dispenser and verifying the outcome.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: hero_health
+    confirm:
+      required: true
+      selector:
+        boolean:

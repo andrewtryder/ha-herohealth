@@ -34,6 +34,7 @@ async def async_setup_entry(
     add_entities(
         [
             ConnectivitySensor(c),
+            VacationModeSensor(c),
             DispenseAvailableSensor(c),
             *[SlotLowSensor(c, n) for n in range(1, 11)],
         ]
@@ -50,6 +51,24 @@ class ConnectivitySensor(HeroEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return not bool(self.coordinator.data["offline"].get("hero_offline", True))
+
+
+class VacationModeSensor(HeroEntity, BinarySensorEntity):
+    """Report whether Hero has entered vacation mode."""
+
+    _attr_translation_key = "vacation_mode"
+    _attr_icon = "mdi:airplane"
+
+    def __init__(self, coordinator: HeroCoordinator) -> None:
+        super().__init__(coordinator, "vacation_mode")
+
+    @property
+    def is_on(self) -> bool | None:
+        return (self.coordinator.data or {}).get("vacation_mode")
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
 
 
 class DispenseAvailableSensor(HeroEntity, BinarySensorEntity):
@@ -77,6 +96,9 @@ class DispenseAvailableSensor(HeroEntity, BinarySensorEntity):
             dt_util.now(),
             journal=journal,
             device_tz=device_tz,
+            as_needed_dispense_pending=(
+                getattr(session, "as_needed_dispense_pending", False) is True
+            ),
         )
 
     @property

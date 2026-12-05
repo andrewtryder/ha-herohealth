@@ -313,6 +313,8 @@ async def test_client_headers_requests_and_endpoint_wrappers():
     await client.check_app_version()
     await client.caregiver_patient_list()
     await client.user_status("chosen")
+    await client.user_flags()
+    client._request.assert_awaited_with("/frontend/user-flags/")
     await client.check_hero_offline()
     await client.last_d2d_config()
     await client.home_screen_doses()
@@ -321,7 +323,7 @@ async def test_client_headers_requests_and_endpoint_wrappers():
     await client.stats("2026-01-01")
     await client.insights_list("2026-01-01")
     await client.milestones_list()
-    assert client._request.await_count == 11
+    assert client._request.await_count == 12
 
 
 @pytest.mark.asyncio

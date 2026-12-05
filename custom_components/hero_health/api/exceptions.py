@@ -29,5 +29,13 @@ class HeroDispenseError(HeroError):
     """A safety-sensitive dispensing operation failed."""
 
 
+class HeroAsNeededDispenseDenied(HeroDispenseError):
+    """An as-needed dispense failed a safety preflight check."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 class HeroDispenseOutcomeUnknown(HeroDispenseError):
     """A start command was sent but Hero did not confirm the final outcome."""
