@@ -30,6 +30,12 @@ configured local timezone; offset-bearing timestamps retain their offsets.
 
 ## Physical Device Metadata and Schedule Fallback
 
+- **Vacation mode** reads `in_vacation_mode` from `/frontend/user-flags/`.
+  Android app functions `useCorrectFlags` (11765) and
+  `AllFeaturesContextProvider` (11762) feed this field into the active vacation
+  indicator. The integration accepts explicit Boolean values and leaves the
+  sensor unavailable when the flag is missing, invalid, or the request fails.
+  The schema smoke report includes the field name and type.
 - **Device Registry Metadata**: Serial number, model code, and hardware family are
   read from confirmed `user-status` payload fields (`serial`, `device_manifest.model`,
   `device_manifest.family`). Home Assistant device registry identity remains

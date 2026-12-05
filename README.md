@@ -41,6 +41,10 @@ Monitor dispenser connectivity, upcoming and recent doses, missed doses, seven-d
 
 Available entities can include the next scheduled dose, doses taken and missed, recent dose activity, seven-day adherence, low-medication counts, individual medication slots, and dispenser connectivity. The dispense-availability sensor and scheduled-dose button are separate from monitoring entities. Entity availability depends on the dispenser and account data.
 
+The **Vacation mode** binary sensor shows whether Hero reports that the
+dispenser is currently in vacation mode. It is unavailable when Hero does not
+provide that state.
+
 ## Common problems and troubleshooting
 
 - If the dispenser appears unavailable or information is missing, check its connectivity and the Hero app, then review the integration in **Settings → Devices & services**.

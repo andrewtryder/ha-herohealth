@@ -160,7 +160,7 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             results = await self.session.async_execute(self._async_fetch_snapshot)
-            offline, status, config, doses, events, stats, schedules = results
+            offline, status, config, doses, events, stats, schedules, flags = results
             # These values form the authoritative snapshot used by entities and
             # dispensing.  Never turn a transient failure into invented empty
             # data: DataUpdateCoordinator will retain the last good snapshot.
@@ -200,6 +200,9 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(schedules, dict) and not isinstance(schedules, Exception)
                 else None
             )
+            vacation_mode = (
+                flags.get("in_vacation_mode") if isinstance(flags, dict) else None
+            )
 
             device_timezone = (
                 status.get("device_timezone") if isinstance(status, dict) else None
@@ -227,6 +230,9 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {
                 "offline": offline,
                 "status": status,
+                "vacation_mode": (
+                    vacation_mode if isinstance(vacation_mode, bool) else None
+                ),
                 "medications": medications,
                 "doses": doses,
                 "schedules": valid_schedules,
@@ -260,6 +266,11 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if callable(getattr(client, "pills_by_schedules", None))
             else asyncio.sleep(0, result={"schedules": []})
         )
+        flags_coro = (
+            client.user_flags()
+            if callable(getattr(client, "user_flags", None))
+            else asyncio.sleep(0, result=None)
+        )
         results = await asyncio.gather(
             client.check_hero_offline(),
             client.user_status(),
@@ -268,9 +279,11 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             client.get_home_screen_events(),
             client.stats(dt_util.now().date().isoformat()),
             schedules_coro,
+            flags_coro,
             return_exceptions=True,
         )
-        for result in results:
+        # The flags endpoint is optional. A failure there only affects vacation mode.
+        for result in results[:-1]:
             if isinstance(result, HeroAuthenticationError):
                 raise result
         return results

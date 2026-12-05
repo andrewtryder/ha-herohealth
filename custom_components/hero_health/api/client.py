@@ -120,6 +120,9 @@ class HeroCloudClient:
             "/frontend/user-status/", account_id=explicit_account_id
         )
 
+    async def user_flags(self) -> Any:
+        return await self._request("/frontend/user-flags/")
+
     async def check_hero_offline(self) -> Any:
         return await self._request("/frontend/check-hero-offline/")
 

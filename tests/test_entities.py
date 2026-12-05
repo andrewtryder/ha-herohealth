@@ -15,6 +15,7 @@ from custom_components.hero_health.binary_sensor import (
     ConnectivitySensor,
     DispenseAvailableSensor,
     SlotLowSensor,
+    VacationModeSensor,
 )
 from custom_components.hero_health.button import DispenseScheduledDoseButton
 from custom_components.hero_health.coordinator import HeroCoordinator
@@ -368,8 +369,26 @@ async def test_binary_sensor_setup_entry():
     entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
     added = []
     await async_setup_binary_entry(None, entry, added.extend)
-    assert len(added) == 12
+    assert len(added) == 13
     assert any(isinstance(entity, DispenseAvailableSensor) for entity in added)
+    assert any(isinstance(entity, VacationModeSensor) for entity in added)
+
+
+def test_vacation_mode_sensor_reports_known_state_and_availability():
+    coordinator = FakeCoordinator()
+    sensor = VacationModeSensor(coordinator)
+    assert sensor.is_on is None
+    assert not sensor.available
+
+    coordinator.data["vacation_mode"] = False
+    assert sensor.available
+    assert sensor.is_on is False
+
+    coordinator.data["vacation_mode"] = True
+    assert sensor.available
+    assert sensor.is_on is True
+    coordinator.last_update_success = False
+    assert not sensor.available
 
 
 @pytest.mark.asyncio
