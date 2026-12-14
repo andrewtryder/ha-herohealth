@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/andrewtryder/ha-herohealth/compare/v0.6.5...v0.7.0) (2026-12-14)
+
+
+### Features
+
+* support as-needed medication dispensing ([#74](https://github.com/andrewtryder/ha-herohealth/issues/74)) ([75f4ca3](https://github.com/andrewtryder/ha-herohealth/commit/75f4ca351816428aa5390529c959e0aa2cd88dd1))
+
 ## [0.6.5](https://github.com/andrewtryder/ha-herohealth/compare/v0.6.4...v0.6.5) (2026-11-09)
 
 
