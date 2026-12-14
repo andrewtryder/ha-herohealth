@@ -46,10 +46,19 @@ jobs:
           manifest_path = Path("custom_components/hero_health/manifest.json")
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           current = next(
-              r.split("==", 1)[1]
-              for r in manifest["requirements"]
-              if r.startswith("herohealth==")
+              (
+                  r.split("==", 1)[1]
+                  for r in manifest.get("requirements", [])
+                  if isinstance(r, str) and r.startswith("herohealth==")
+              ),
+              None,
           )
+          if current is None:
+              print("manifest.json does not declare a herohealth== pin yet; skipping update.")
+              out = Path(os.environ["GITHUB_OUTPUT"])
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write("changed=false\n")
+              raise SystemExit(0)
 
           with urllib.request.urlopen("https://pypi.org/pypi/herohealth/json", timeout=20) as resp:
               data = json.load(resp)
@@ -100,11 +109,13 @@ jobs:
 
           pyproject_path = Path("pyproject.toml")
           text = pyproject_path.read_text(encoding="utf-8")
-          updated = re.sub(
+          updated, count = re.subn(
               r'"herohealth==[0-9]+\.[0-9]+\.[0-9]+"',
               f'"herohealth=={target}"',
               text,
           )
+          if count != 1:
+              raise SystemExit(f"Expected 1 herohealth pin in pyproject.toml, found {count}")
           pyproject_path.write_text(updated, encoding="utf-8")
           PY
           uv lock --upgrade-package herohealth
@@ -122,12 +133,16 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           BRANCH="deps/herohealth-${TARGET_VERSION}"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" || true
           git checkout -b "$BRANCH"
           git add custom_components/hero_health/manifest.json pyproject.toml uv.lock
           git commit -m "build(deps): update herohealth to ${TARGET_VERSION}"
-          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${BRANCH}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push --force-with-lease "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:${BRANCH}"
           EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
           BODY=$(cat <<EOF
           Updates \`herohealth\` from \`${CURRENT_VERSION}\` to \`${TARGET_VERSION}\`.

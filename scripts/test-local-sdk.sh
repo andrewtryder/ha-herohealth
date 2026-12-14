@@ -19,10 +19,9 @@ uv venv --clear --python 3.14 "$VENV_DIR"
 uv pip install --python "$VENV_DIR/bin/python" \
     "pytest-homeassistant-custom-component==0.13.357" \
     "pytest==9.0.3" "pytest-asyncio==1.4.0" "pytest-cov==7.1.0" \
-    "pytest-socket==0.8.0" "ruff==0.17.6"
-uv pip install --python "$VENV_DIR/bin/python" --no-deps -e "$SDK_PATH"
-uv pip install --python "$VENV_DIR/bin/python" \
-    "python-dotenv>=1.2.4,<2" "websockets>=17.4,<18" "filelock>=4.3.1,<5"
+    "pytest-socket==0.8.0" "ruff==0.17.6" \
+    "$SDK_PATH"
+uv pip check --python "$VENV_DIR/bin/python"
 
 "$VENV_DIR/bin/python" scripts/check_sdk_pin.py --skip-lock-check
 "$VENV_DIR/bin/ruff" check .
