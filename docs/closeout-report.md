@@ -2,7 +2,7 @@
 
 > Historical assessment from 2026-12-14. Counts, release state, and recommendations below are a snapshot, not current status. The prior CodeQL false-positive conclusion is unverified: configured URLs may include sensitive path or query data, so alert #1 remains open. Do not bulk-dismiss Dependabot alerts. Claims of non-reachability and audit results below are historical findings, not independently revalidated for this closeout. SDK secret scanning and push protection were subsequently enabled. HA v0.8.0 and SDK v0.3.0 were published; HA PRs #79 and #80 and SDK PR #13 were merged. The SDK Release Please run after #13 failed with bad credentials and requires a valid repository secret.
 
-**Date:** 2026-12-14  
+**Date:** 2026-12-14
 **Architecture Preserved:** `ha-herohealth → herohealth → HeroConnect API`
 
 ---
