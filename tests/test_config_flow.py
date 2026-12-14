@@ -5,7 +5,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 import voluptuous as vol
-from herohealth import AuthError, HeroConnectionError, HeroError, TokenSet
+from herohealth import (
+    AuthError,
+    HeroConnectionError,
+    HeroError,
+    RateLimitError,
+    TokenSet,
+)
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.selector import TextSelector
@@ -157,6 +163,7 @@ async def test_user_flow_selects_multiple_accounts(hass, fake_sessions):
     ("error", "expected"),
     [
         (AuthError("no"), "invalid_auth"),
+        (RateLimitError("limited", retry_after=60), "cannot_connect"),
         (HeroConnectionError("no"), "cannot_connect"),
         (HeroError("generic"), "invalid_response"),
     ],
@@ -184,6 +191,15 @@ async def test_flow_handles_empty_accounts_and_validation_errors(hass, fake_sess
     assert result["errors"] == {"base": "invalid_response"}
     fake_sessions.accounts = [{"account_id": "fake-account-1"}]
     fake_sessions.initialize_errors = [None, HeroConnectionError("offline")]
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "user"},
+        data={CONF_EMAIL: "test@example.invalid", CONF_PASSWORD: "fake-password"},
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    # Validation RateLimitError -> cannot_connect (never invalid_auth)
+    fake_sessions.initialize_errors = [None, RateLimitError("limited", retry_after=30)]
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "user"},
@@ -569,6 +585,7 @@ async def test_reconfigure_aborts_if_new_account_already_configured(
     ("error", "expected"),
     [
         (AuthError("no"), "invalid_auth"),
+        (RateLimitError("limited"), "cannot_connect"),
         (HeroConnectionError("no"), "cannot_connect"),
     ],
 )

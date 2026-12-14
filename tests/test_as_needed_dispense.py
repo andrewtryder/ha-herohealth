@@ -12,6 +12,7 @@ from herohealth import (
     DispenseError,
     DispenseOutcomeUnknown,
     HeroConnectionError,
+    RateLimitError,
 )
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.components.button import DATA_COMPONENT as BUTTON_COMPONENT
@@ -105,8 +106,8 @@ async def as_needed(hass):
 
 
 async def test_as_needed_refreshes_and_persists_before_start(as_needed):
-    async def dispense(pill_id, quantity, *, dry_run, on_start_sent):
-        assert (pill_id, quantity, dry_run) == (123, 1, False)
+    async def dispense(pill_id, quantity, *, dry_run, confirm, on_start_sent):
+        assert (pill_id, quantity, dry_run, confirm) == (123, 1, False, True)
         as_needed.coordinator.async_refresh.assert_awaited_once()
         await on_start_sent()
         assert as_needed.session.as_needed_dispense_pending
@@ -186,6 +187,7 @@ async def test_as_needed_refresh_failure_blocks_dispense(as_needed):
     ("error", "translation_key"),
     [
         (HeroConnectionError, "connection_failure"),
+        (RateLimitError, "connection_failure"),
         (AuthError, "authentication_required"),
         (DispenseError, "as_needed_dispense_rejected"),
     ],
@@ -211,8 +213,9 @@ async def test_as_needed_passcode_requirement_has_actionable_error(as_needed):
 
 
 async def test_as_needed_unknown_outcome_blocks_both_dispense_actions(as_needed):
-    async def interrupted(*_args, dry_run, on_start_sent):
+    async def interrupted(*_args, dry_run, confirm, on_start_sent):
         assert dry_run is False
+        assert confirm is True
         await on_start_sent()
         raise DispenseOutcomeUnknown("completion missing")
 
@@ -251,8 +254,9 @@ async def test_unknown_scheduled_outcome_blocks_as_needed_dispense(as_needed):
 async def test_as_needed_journal_write_failure_blocks_start(as_needed, write_error):
     started = Mock()
 
-    async def dispense(*_args, dry_run, on_start_sent):
+    async def dispense(*_args, dry_run, confirm, on_start_sent):
         assert dry_run is False
+        assert confirm is True
         await on_start_sent()
         started()
 
@@ -307,8 +311,8 @@ async def test_as_needed_button_press_uses_admin_guard_and_requests_one_pill(
         await as_needed_button(Context(user_id=user.id))
     as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
-    async def dispense(pill_id, quantity, *, dry_run, on_start_sent):
-        assert (pill_id, quantity, dry_run) == (123, 1, False)
+    async def dispense(pill_id, quantity, *, dry_run, confirm, on_start_sent):
+        assert (pill_id, quantity, dry_run, confirm) == (123, 1, False, True)
         await on_start_sent()
         assert as_needed.session.as_needed_dispense_pending
 

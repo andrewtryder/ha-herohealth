@@ -139,3 +139,16 @@ def test_schema_lines_inspect_all_list_entries():
 async def test_schema_mode_calls_schedule_endpoint(monkeypatch):
     monkeypatch.setenv("HERO_SMOKE_SCHEMA", "1")
     await test_async_run_uses_only_approved_read_only_calls(monkeypatch)
+
+
+def test_main_handles_rate_limit_separately_from_auth(monkeypatch, capsys):
+    from herohealth import RateLimitError
+
+    async def limited():
+        raise RateLimitError("rate limited", retry_after=30)
+
+    monkeypatch.setattr(live_smoke, "async_run", limited)
+    assert live_smoke.main() == 1
+    err = capsys.readouterr().err
+    assert "rate limited" in err
+    assert "authentication failed" not in err

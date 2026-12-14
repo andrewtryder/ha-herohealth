@@ -88,3 +88,32 @@ async def test_ha_store_adapter_wraps_store(hass):
     assert await adapter.load() == {"identity": {"email": "a", "account_id": "1"}}
     await adapter.save({"hello": "world"})
     raw_store.async_save.assert_awaited_once_with({"hello": "world"})
+
+
+async def test_hero_session_has_no_split_brain_sdk_persistence(hass):
+    import time
+
+    from herohealth import TokenSet
+
+    from custom_components.hero_health.session import HeroSession
+
+    session = HeroSession(hass, "split-brain-entry", "u@example.invalid", "pw", "acc-1")
+    session._tokens = TokenSet(
+        "acc-tok", "ref-tok", expires_at=time.time() + 60, oauth_client_id=None
+    )
+    session._sdk.tokens = session._tokens
+    session._sdk._store_loaded = True
+    await session.async_mark_dispense_start_sent("2099-01-01T08:00:00+00:00")
+    await session.async_mark_as_needed_dispense_start_sent("prn-req-1")
+
+    before = await session._store.async_load()
+    assert before is not None
+    assert "dispense_journal" in before
+    assert "as_needed_dispense_attempts" in before
+
+    # SDK instance must NOT overwrite HA Store during its own state/persistence checks
+    assert session._sdk._persist_tokens is False
+    await session._sdk.save_persisted_state()
+    after = await session._store.async_load()
+    assert after == before
+    await session.async_close()

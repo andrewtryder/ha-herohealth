@@ -1551,3 +1551,121 @@ async def test_admin_services_registered_with_admin_permission(hass, monkeypatch
             context=non_admin_context,
             blocking=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_setup_and_dispense_rate_limit_are_transient(monkeypatch):
+    from herohealth import DispenseJournalError
+    from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+
+    from custom_components.hero_health import async_dispense_dose
+
+    class RateLimitedSession(FakeSession):
+        async def async_initialize(self):
+            raise RateLimitError("limited", retry_after=60)
+
+    entry = SimpleNamespace(
+        entry_id="entry-rl",
+        data={"email": "test@example.invalid", "password": "fake"},
+        runtime_data=None,
+    )
+    hass = SimpleNamespace(services=FakeServices(), config_entries=FakeEntries([entry]))
+    monkeypatch.setattr("custom_components.hero_health.HeroSession", RateLimitedSession)
+    with pytest.raises(ConfigEntryNotReady):
+        await async_setup_entry(hass, entry)
+
+    # RateLimitError in async_dispense_dose -> connection_failure
+    dose = dt_util.now().isoformat()
+
+    class RLDispenseSession(FakeSession):
+        async def async_execute(self, _operation):
+            raise RateLimitError("limited", retry_after=30)
+
+    rl_session = RLDispenseSession()
+    coord = FakeCoordinator(None, entry, rl_session)
+    coord.data = {
+        "doses": {
+            "dates": [
+                {
+                    "times": [
+                        {
+                            "scheduled_datetime": dose,
+                            "doses": [{"state": "time_to_take"}],
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    entry.runtime_data = SimpleNamespace(coordinator=coord)
+    admin_user = SimpleNamespace(id="admin", is_admin=True)
+    hass2 = SimpleNamespace(
+        config_entries=FakeEntries([entry]),
+        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=admin_user)),
+    )
+    with pytest.raises(HomeAssistantError) as exc:
+        await async_dispense_dose(hass2, "entry-rl", context=Context(user_id="admin"))
+    assert exc.value.translation_key == "connection_failure"
+
+    # DispenseJournalError on post-dispense scheduled save
+    class FailingJournalSaveSession(FakeSession):
+        async def async_execute(self, operation):
+            ws = AsyncMock(return_value={"status": "completed"})
+            return await operation(SimpleNamespace(dispense_scheduled_ws=ws))
+
+        async def async_save_dispense_id(self, _ident):
+            raise DispenseJournalError("disk full")
+
+    coord2 = FakeCoordinator(None, entry, FailingJournalSaveSession())
+    coord2.data = coord.data
+    entry.runtime_data = SimpleNamespace(coordinator=coord2)
+    with pytest.raises(HomeAssistantError) as jexc:
+        await async_dispense_dose(hass2, "entry-rl", context=Context(user_id="admin"))
+    assert jexc.value.translation_key == "dispense_journal_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_propagates_cancelled_error_and_single_login_retry(hass):
+    entry = SimpleNamespace(entry_id="entry-cancel", unique_id="hero-1")
+    client = SimpleNamespace(
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={"dates": []}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
+    )
+    coord = HeroCoordinator(
+        hass, entry, SimpleNamespace(async_execute=lambda op: op(client))
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await coord._async_fetch_snapshot(client)
+
+    # async_execute calls login_with_password once when refresh+password fail
+    session = object.__new__(HeroSession)
+    session._lock = asyncio.Lock()
+    session._state_lock = asyncio.Lock()
+    session._tokens = TokenSet("acc", "ref", expires_in=3600, created_at=9_999_999_999)
+    session._email = "u@example.invalid"
+    session._password = "pw"
+    session._persist = False
+    session._store = SimpleNamespace(async_save=AsyncMock())
+    session.client = SimpleNamespace()
+    login_mock = AsyncMock(side_effect=AuthError("bad creds"))
+    session._auth = SimpleNamespace(
+        refresh_access_token=AsyncMock(side_effect=AuthError("revoked")),
+        login_with_password=login_mock,
+    )
+    with pytest.raises(AuthError):
+        await session.async_execute(AsyncMock(side_effect=AuthError("401")))
+    assert login_mock.await_count == 1
