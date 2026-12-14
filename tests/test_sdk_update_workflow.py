@@ -406,3 +406,267 @@ def test_update_workflow_enforces_privilege_separation():
     assert push_step["env"]["GH_TOKEN"] == "${{ secrets.RELEASE_PLEASE_TOKEN }}"
     for forbidden in ("python", "uv ", "pytest", "pre-commit", "ruff"):
         assert forbidden not in push_step["run"]
+
+
+def test_update_workflow_stages_non_hidden_artifact_and_guards_refs():
+    wf_path = REPO_ROOT / ".github" / "workflows" / "update-herohealth-sdk.yml"
+    raw = wf_path.read_text(encoding="utf-8")
+    wf = yaml.safe_load(raw)
+
+    assert ".sdk-update-artifact" not in raw
+
+    jobs = wf["jobs"]
+    prep = jobs["prepare-and-validate"]
+    open_pr = jobs["open-pr"]
+
+    assert prep["if"] == "github.ref == 'refs/heads/main'"
+    assert open_pr["if"] == (
+        "github.ref == 'refs/heads/main' && "
+        "needs.prepare-and-validate.outputs.changed == 'true'"
+    )
+
+    upload_step = next(
+        s
+        for s in prep["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact")
+    )
+    assert upload_step["if"] == "steps.check.outputs.changed == 'true'"
+    assert upload_step["with"]["path"] == "sdk-update-artifact"
+    assert upload_step["with"]["if-no-files-found"] == "error"
+    assert not upload_step["with"].get("include-hidden-files")
+    assert all(
+        not part.startswith(".") for part in Path(upload_step["with"]["path"]).parts
+    )
+
+    prep_update_step = next(
+        s
+        for s in prep["steps"]
+        if s.get("name") == "Update pin, lockfile, and validate"
+    )
+    assert "mkdir -p sdk-update-artifact" in prep_update_step["run"]
+    assert (
+        "cp custom_components/hero_health/manifest.json "
+        "sdk-update-artifact/manifest.json" in prep_update_step["run"]
+    )
+    assert (
+        "cp pyproject.toml sdk-update-artifact/pyproject.toml"
+        in prep_update_step["run"]
+    )
+    assert "cp uv.lock sdk-update-artifact/uv.lock" in prep_update_step["run"]
+
+    download_step = next(
+        s
+        for s in open_pr["steps"]
+        if str(s.get("uses", "")).startswith("actions/download-artifact")
+    )
+    assert download_step["with"]["path"] == "sdk-update-artifact"
+    assert all(
+        not part.startswith(".") for part in Path(download_step["with"]["path"]).parts
+    )
+
+    plan_step = next(s for s in open_pr["steps"] if s.get("id") == "plan")
+    for expected in (
+        '"sdk-update-artifact/manifest.json"',
+        '"sdk-update-artifact/pyproject.toml"',
+        '"sdk-update-artifact/uv.lock"',
+        "rm -rf sdk-update-artifact",
+    ):
+        assert expected in plan_step["run"]
+
+    warn_step = next(
+        s
+        for s in open_pr["steps"]
+        if s.get("name") == "Warn when skipping unsafe or conflicting PR update"
+    )
+    assert "steps.plan.outputs.action == 'skip_stale_base'" in warn_step["if"]
+
+
+def test_open_pr_does_not_execute_artifact_code_and_masks_auth_header():
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "update-herohealth-sdk.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    jobs = wf["jobs"]
+    prep = jobs["prepare-and-validate"]
+    open_pr = jobs["open-pr"]
+
+    assert "secrets." not in json.dumps(prep)
+
+    steps = open_pr["steps"]
+    checkout_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("actions/checkout")
+    )
+    download_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("actions/download-artifact")
+    )
+    assert checkout_idx < download_idx
+    assert (
+        steps[checkout_idx]["with"]["ref"]
+        == "${{ needs.prepare-and-validate.outputs.base_sha }}"
+    )
+    assert steps[checkout_idx]["with"]["persist-credentials"] is False
+
+    for step in steps:
+        run_cmd = step.get("run", "")
+        if not run_cmd:
+            continue
+        for forbidden in (
+            "uv ",
+            "pip ",
+            "pytest",
+            "pre-commit",
+            "bash sdk-update-artifact",
+            "sdk-update-artifact/",
+        ):
+            if forbidden == "sdk-update-artifact/":
+                assert not re.search(r"python[0-9.]*\s+sdk-update-artifact/", run_cmd)
+                assert not re.search(r"sdk-update-artifact/\S*\.py", run_cmd)
+            else:
+                assert forbidden not in run_cmd
+        for line in run_cmd.splitlines():
+            stripped = line.strip()
+            if "python" in stripped:
+                assert (
+                    "python3 scripts/check_sdk_pin.py" in stripped
+                    or "python3 scripts/update_sdk.py" in stripped
+                )
+
+    push_step = next(
+        s for s in steps if s.get("name") == "Open dependency update pull request"
+    )
+    push_run = push_step["run"]
+    assert push_step["if"] == (
+        "steps.plan.outputs.action == 'create' || steps.plan.outputs.action == 'update'"
+    )
+    assert "::add-mask::${AUTH_HEADER}" in push_run
+    assert push_run.index("::add-mask::${AUTH_HEADER}") < push_run.index(
+        "GIT_CONFIG_VALUE_0"
+    )
+    assert '-c "http' not in push_run
+    assert "set -x" not in push_run
+    assert 'echo "$GH_TOKEN"' not in push_run
+    assert 'echo "${GH_TOKEN}"' not in push_run
+
+
+def test_evaluate_branch_safety_base_on_main_and_stale_main():
+    with pytest.raises(ValueError, match="origin/main"):
+        update_sdk.evaluate_branch_safety(
+            target_version="0.3.1",
+            open_prs=[],
+            remote_branch_exists=False,
+            remote_sha=None,
+            remote_has_common_ancestor=False,
+            remote_commits=[],
+            remote_changed_files=set(),
+            files_identical_to_remote=False,
+            remote_based_on_base=False,
+            base_on_main=False,
+        )
+
+    stale = update_sdk.evaluate_branch_safety(
+        target_version="0.3.1",
+        open_prs=[],
+        remote_branch_exists=False,
+        remote_sha=None,
+        remote_has_common_ancestor=False,
+        remote_commits=[],
+        remote_changed_files=set(),
+        files_identical_to_remote=False,
+        remote_based_on_base=False,
+        base_on_main=True,
+        main_changed_managed_files=True,
+    )
+    assert stale.action == "skip_stale_base"
+
+
+def test_inspect_git_and_plan_pr_rejects_non_main_and_stale_main(tmp_path: Path):
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    _git(tmp_path, "init", "--bare", str(origin))
+    _git(tmp_path, "clone", str(origin), str(work))
+
+    human_env = {
+        "GIT_AUTHOR_NAME": "Andrew",
+        "GIT_AUTHOR_EMAIL": "andrew@example.invalid",
+        "GIT_COMMITTER_NAME": "Andrew",
+        "GIT_COMMITTER_EMAIL": "andrew@example.invalid",
+    }
+
+    (work / "custom_components" / "hero_health").mkdir(parents=True)
+    (work / "custom_components" / "hero_health" / "manifest.json").write_text(
+        '{"requirements": ["herohealth==0.3.0"]}\n', encoding="utf-8"
+    )
+    (work / "pyproject.toml").write_text(
+        'dependencies = ["herohealth==0.3.0"]\n', encoding="utf-8"
+    )
+    (work / "uv.lock").write_text('version = "0.3.0"\n', encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "chore: base", env=human_env)
+    _git(work, "branch", "-M", "main")
+    _git(work, "push", "-u", "origin", "main")
+    base_sha = _git(work, "rev-parse", "HEAD")
+
+    # Side branch commit not in origin/main must be rejected
+    _git(work, "checkout", "-b", "feature/unmerged")
+    (work / "README.md").write_text("side branch\n", encoding="utf-8")
+    _git(work, "add", "README.md")
+    _git(work, "commit", "-m", "feat: side", env=human_env)
+    side_sha = _git(work, "rev-parse", "HEAD")
+
+    with pytest.raises(ValueError, match="not an ancestor"):
+        update_sdk.inspect_git_and_plan_pr(
+            work,
+            current_version="0.3.0",
+            target_version="0.3.1",
+            base_sha=side_sha,
+            open_prs=[],
+        )
+
+    # Non-managed change on main after base_sha does NOT block
+    _git(work, "checkout", "main")
+    (work / "README.md").write_text("docs update\n", encoding="utf-8")
+    _git(work, "add", "README.md")
+    _git(work, "commit", "-m", "docs: readme", env=human_env)
+    _git(work, "push", "origin", "main")
+    _git(work, "fetch", "origin")
+    (work / "custom_components" / "hero_health" / "manifest.json").write_text(
+        '{"requirements": ["herohealth==0.3.1"]}\n', encoding="utf-8"
+    )
+
+    ok_plan = update_sdk.inspect_git_and_plan_pr(
+        work,
+        current_version="0.3.0",
+        target_version="0.3.1",
+        base_sha=base_sha,
+        open_prs=[],
+    )
+    assert ok_plan.action == "create"
+
+    # Managed file change on main after base_sha returns skip_stale_base
+    _git(work, "checkout", "--", ".")
+    (work / "custom_components" / "hero_health" / "manifest.json").write_text(
+        '{"requirements": ["herohealth==0.3.0"], "version": "0.8.0"}\n',
+        encoding="utf-8",
+    )
+    _git(work, "add", "custom_components/hero_health/manifest.json")
+    _git(work, "commit", "-m", "chore: bump manifest", env=human_env)
+    _git(work, "push", "origin", "main")
+    _git(work, "fetch", "origin")
+    (work / "custom_components" / "hero_health" / "manifest.json").write_text(
+        '{"requirements": ["herohealth==0.3.1"], "version": "0.8.0"}\n',
+        encoding="utf-8",
+    )
+
+    stale_plan = update_sdk.inspect_git_and_plan_pr(
+        work,
+        current_version="0.3.0",
+        target_version="0.3.1",
+        base_sha=base_sha,
+        open_prs=[],
+    )
+    assert stale_plan.action == "skip_stale_base"

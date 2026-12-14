@@ -47,7 +47,8 @@ class VersionDecision:
 class PrPlan:
     """Safe branch and PR action computed before touching git/GitHub."""
 
-    action: str  # create | update | noop | skip_conflict | skip_manual_changes
+    # create | update | noop | skip_conflict | skip_manual_changes | skip_stale_base
+    action: str
     branch: str
     title: str
     existing_pr: str
@@ -223,9 +224,29 @@ def evaluate_branch_safety(
     remote_changed_files: set[str],
     files_identical_to_remote: bool,
     remote_based_on_base: bool,
+    base_on_main: bool = True,
+    main_changed_managed_files: bool = False,
 ) -> PrPlan:
     """Decide whether to create, update, no-op, or skip without overwriting work."""
     title = build_pr_title(target_version)
+
+    if not base_on_main:
+        raise ValueError(
+            "Base commit is not an ancestor of origin/main; "
+            "refusing to open dependency PR"
+        )
+
+    if main_changed_managed_files:
+        return PrPlan(
+            action="skip_stale_base",
+            branch=CANONICAL_BRANCH,
+            title=title,
+            existing_pr="",
+            remote_sha="",
+            reason=(
+                "main changed SDK-managed files since validation; rerun the workflow"
+            ),
+        )
 
     matching_prs = [
         pr
@@ -377,8 +398,40 @@ def inspect_git_and_plan_pr(
     target_version: str,
     base_sha: str,
     open_prs: list[dict[str, Any]],
+    main_ref: str = "refs/remotes/origin/main",
 ) -> PrPlan:
     """Inspect local git refs for origin/deps/herohealth-sdk and plan safely."""
+    main_rev = _run_git(root, "rev-parse", "--verify", "--quiet", main_ref, check=False)
+    if main_rev.returncode != 0:
+        raise ValueError(f"Main reference {main_ref!r} could not be resolved")
+
+    ancestor_proc = _run_git(
+        root, "merge-base", "--is-ancestor", base_sha, main_ref, check=False
+    )
+    base_on_main = ancestor_proc.returncode == 0
+    if not base_on_main:
+        raise ValueError(
+            f"Base commit {base_sha} is not an ancestor of {main_ref}; "
+            "refusing to open dependency PR"
+        )
+
+    main_diff_proc = _run_git(
+        root,
+        "diff",
+        "--quiet",
+        base_sha,
+        main_ref,
+        "--",
+        *sorted(MANAGED_PATHS),
+        check=False,
+    )
+    if main_diff_proc.returncode not in (0, 1):
+        raise ValueError(
+            f"Failed to compare {base_sha} against {main_ref}: "
+            f"{main_diff_proc.stderr.strip()}"
+        )
+    main_changed_managed_files = main_diff_proc.returncode == 1
+
     remote_ref = f"refs/remotes/origin/{CANONICAL_BRANCH}"
     rev_proc = _run_git(
         root, "rev-parse", "--verify", "--quiet", remote_ref, check=False
@@ -451,6 +504,8 @@ def inspect_git_and_plan_pr(
         remote_changed_files=remote_changed_files,
         files_identical_to_remote=files_identical_to_remote,
         remote_based_on_base=remote_based_on_base,
+        base_on_main=base_on_main,
+        main_changed_managed_files=main_changed_managed_files,
     )
 
 
