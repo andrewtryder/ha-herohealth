@@ -6,7 +6,13 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
-from herohealth import AuthError, HeroConnectionError, HeroError, TokenSet
+from herohealth import (
+    AuthError,
+    HeroConnectionError,
+    HeroError,
+    RateLimitError,
+    TokenSet,
+)
 from herohealth.protocol import extract_discovered_accounts
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
@@ -92,6 +98,12 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     }
                 ),
             )
+        except RateLimitError:
+            return self.async_show_form(
+                step_id=step_id,
+                data_schema=_schema(),
+                errors={"base": "cannot_connect"},
+            )
         except AuthError:
             return self.async_show_form(
                 step_id=step_id, data_schema=_schema(), errors={"base": "invalid_auth"}
@@ -154,6 +166,8 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             client = await validation.async_initialize()
             await client.user.status(account_id=account_id)
             tokens = validation.tokens
+        except RateLimitError:
+            return self._show_error(step_id, schema, "cannot_connect")
         except AuthError:
             return self._show_error(step_id, schema, "invalid_auth")
         except HeroConnectionError:

@@ -11,6 +11,7 @@ from herohealth import (
     DispenseOutcomeUnknown,
     HeroConnectionError,
     HeroError,
+    RateLimitError,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_CONFIG_ENTRY_ID as HA_ATTR_CONFIG_ENTRY_ID
@@ -173,6 +174,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeroHealthConfigEntry) -
         await coordinator.async_config_entry_first_refresh()
         if coordinator.device_tz is not None:
             session.device_tz = coordinator.device_tz
+    except RateLimitError as err:
+        await session.async_close()
+        raise ConfigEntryNotReady(
+            translation_domain=DOMAIN, translation_key="setup_connection_failure"
+        ) from err
     except AuthError as err:
         await session.async_close()
         raise ConfigEntryAuthFailed(
@@ -319,6 +325,7 @@ async def async_dispense_as_needed(
                     pill[ATTR_HERO_PILL_ID],
                     quantity,
                     dry_run=False,
+                    confirm=True,
                     on_start_sent=lambda: (
                         session.async_mark_as_needed_dispense_start_sent(request_id)
                     ),
@@ -348,6 +355,12 @@ async def async_dispense_as_needed(
         except HeroConnectionError as err:
             raise HomeAssistantError(
                 "Unable to connect to Hero during the action",
+                translation_domain=DOMAIN,
+                translation_key="connection_failure",
+            ) from err
+        except RateLimitError as err:
+            raise HomeAssistantError(
+                "Hero temporarily rate limited requests",
                 translation_domain=DOMAIN,
                 translation_key="connection_failure",
             ) from err
@@ -441,6 +454,7 @@ async def async_dispense_dose(
                 lambda client: client.dispense_scheduled_ws(
                     selected,
                     dry_run=False,
+                    confirm=True,
                     on_start_sent=(
                         lambda: coordinator.session.async_mark_dispense_start_sent(
                             selected
@@ -448,6 +462,7 @@ async def async_dispense_dose(
                     ),
                 )
             )
+            await coordinator.session.async_save_dispense_id(selected)
         except DispenseOutcomeUnknown as err:
             await _async_refresh_after_dispense(coordinator)
             raise HomeAssistantError(
@@ -456,9 +471,18 @@ async def async_dispense_dose(
                 translation_domain=DOMAIN,
                 translation_key="dispense_outcome_unknown",
             ) from err
+        except DispenseJournalError as err:
+            await _async_refresh_after_dispense(coordinator)
+            raise _dispense_journal_unavailable() from err
         except HeroConnectionError as err:
             raise HomeAssistantError(
                 "Unable to connect to Hero during the action",
+                translation_domain=DOMAIN,
+                translation_key="connection_failure",
+            ) from err
+        except RateLimitError as err:
+            raise HomeAssistantError(
+                "Hero temporarily rate limited requests",
                 translation_domain=DOMAIN,
                 translation_key="connection_failure",
             ) from err
@@ -468,7 +492,6 @@ async def async_dispense_dose(
                 translation_domain=DOMAIN,
                 translation_key="authentication_required",
             ) from err
-        await coordinator.session.async_save_dispense_id(selected)
         await _async_refresh_after_dispense(coordinator)
 
 

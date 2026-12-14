@@ -155,15 +155,12 @@ class HeroSession:
         self._sdk = AsyncHeroClient(
             session=self._http,
             auth_session=self._http,
-            store=HAStoreAdapter(self._store, hass=hass, entry_id=entry_id),
-            email=email,
-            password=password,
             account_id=account_id,
-            persist_tokens=persist,
+            persist_tokens=False,
             load_dotenv=False,
             use_env=False,
             device_tz=device_tz,
-            token_refresh_margin=300.0,
+            token_refresh_margin=0.0,
         )
         self._auth = self._sdk.oauth
         self._tokens: TokenSet | None = None
@@ -232,6 +229,7 @@ class HeroSession:
         assert self._tokens
         if getattr(self, "_sdk", None) is not None:
             self._sdk.tokens = self._tokens
+            self._sdk._store_loaded = True
             self.client = self._sdk
         return getattr(self, "client", None)  # type: ignore[return-value]
 
@@ -421,12 +419,7 @@ class HeroSession:
         except RateLimitError:
             raise
         except AuthError:
-            try:
-                await self._async_ensure_tokens(force_refresh=True)
-            except RateLimitError:
-                raise
-            except AuthError:
-                await self._async_ensure_tokens(force_login=True)
+            await self._async_ensure_tokens(force_refresh=True)
             assert self.client
             return await operation(self.client)
 

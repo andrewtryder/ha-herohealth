@@ -17,6 +17,7 @@ from herohealth import (
     HeroApiError,
     HeroConnectionError,
     HeroError,
+    RateLimitError,
 )
 
 
@@ -189,6 +190,12 @@ def main() -> int:
     try:
         for line in asyncio.run(async_run()):
             print(line)
+    except RateLimitError:
+        print(
+            "Live smoke test failed: Hero rate limited requests.",
+            file=sys.stderr,
+        )
+        return 1
     except AuthError:
         print("Live smoke test failed: Hero authentication failed.", file=sys.stderr)
         return 1

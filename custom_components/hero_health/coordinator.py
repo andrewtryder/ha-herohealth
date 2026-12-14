@@ -222,6 +222,9 @@ class HeroCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             client.user.flags(),
             return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
         # The flags endpoint is optional. A failure there only affects vacation mode.
         for result in results[:-1]:
             if isinstance(result, RateLimitError):
