@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/andrewtryder/ha-herohealth/compare/v0.7.0...v0.8.0) (2026-12-14)
+
+
+### Features
+
+* migrate Hero integration to herohealth 0.3.0 SDK ([#78](https://github.com/andrewtryder/ha-herohealth/issues/78)) ([b631f18](https://github.com/andrewtryder/ha-herohealth/commit/b631f188a67cb31b3a338dac0b3758126ee82c09))
+
 ## [0.7.0](https://github.com/andrewtryder/ha-herohealth/compare/v0.6.5...v0.7.0) (2026-12-14)
 
 
