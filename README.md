@@ -21,6 +21,7 @@ Monitor dispenser connectivity, upcoming and recent doses, missed doses, seven-d
 ## Requirements and compatibility
 
 - Home Assistant **2026.8.3 or newer**, HACS (or the built-in Home Assistant Marketplace in **2026.11+**), a Hero medication dispenser, and a Hero account.
+- Powered by the [`herohealth`](https://github.com/andrewtryder/py-herohealth) Python SDK (`py-herohealth`), installed automatically by Home Assistant from PyPI via `manifest.json`.
 - Some information depends on what Hero currently reports. When a live next-dose window has no future dose, the integration may use the recurring weekly schedule to show the next scheduled time.
 
 ## Install with HACS or Home Assistant Marketplace
