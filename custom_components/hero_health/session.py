@@ -432,6 +432,8 @@ class HeroSession:
     ) -> None:
         if not self._persist:
             return
+        journal = self._get_journal()
+        previous = journal.get(identifier)
         entry: dict[str, Any] = {
             "status": "completed",
             "recorded_at": time.time(),
@@ -441,8 +443,32 @@ class HeroSession:
         )
         if exp is not None:
             entry["expires_at"] = exp
-        self._get_journal()[identifier] = entry
-        await self._async_save_state()
+        journal[identifier] = entry
+        try:
+            await self._async_save_state()
+        except BaseException as err:
+            if isinstance(previous, dict) and previous.get("status") in {
+                "start_sent",
+                "outcome_unknown",
+            }:
+                journal[identifier] = previous
+            else:
+                fallback: dict[str, Any] = {
+                    "status": "outcome_unknown",
+                    "recorded_at": (
+                        previous.get("recorded_at", time.time())
+                        if isinstance(previous, dict)
+                        else time.time()
+                    ),
+                }
+                if exp is not None:
+                    fallback["expires_at"] = exp
+                journal[identifier] = fallback
+            if isinstance(err, asyncio.CancelledError):
+                raise
+            raise DispenseJournalError(
+                "Could not persist scheduled dispense completion"
+            ) from err
 
     async def async_last_dispense_id(self) -> str | None:
         if not self._persist:
@@ -459,7 +485,11 @@ class HeroSession:
     ) -> None:
         """Persist ambiguity before waiting for the device completion event."""
         if not self._persist:
-            return
+            raise DispenseJournalError(
+                "Persistent storage is required before a scheduled dispense can start"
+            )
+        journal = self._get_journal()
+        previous = journal.get(scheduled_datetime)
         entry: dict[str, Any] = {
             "status": "outcome_unknown",
             "recorded_at": time.time(),
@@ -469,14 +499,32 @@ class HeroSession:
         )
         if exp is not None:
             entry["expires_at"] = exp
-        self._get_journal()[scheduled_datetime] = entry
-        await self._async_save_state()
+        journal[scheduled_datetime] = entry
+        try:
+            await self._async_save_state()
+        except asyncio.CancelledError:
+            if previous is None:
+                journal.pop(scheduled_datetime, None)
+            else:
+                journal[scheduled_datetime] = previous
+            raise
+        except Exception as err:
+            if previous is None:
+                journal.pop(scheduled_datetime, None)
+            else:
+                journal[scheduled_datetime] = previous
+            raise DispenseJournalError(
+                "Could not persist scheduled dispense start state"
+            ) from err
 
     async def async_dispense_outcome_unknown(self, scheduled_datetime: str) -> bool:
         if not self._persist:
             return False
         entry = self._get_journal().get(scheduled_datetime)
-        return bool(entry and entry.get("status") == "outcome_unknown")
+        return bool(
+            isinstance(entry, dict)
+            and entry.get("status") in {"start_sent", "outcome_unknown"}
+        )
 
     def is_dispense_blocked(self, scheduled_datetime: str) -> tuple[bool, str | None]:
         """Check whether a dose is blocked by recent completed or unknown state."""
@@ -511,18 +559,8 @@ class HeroSession:
         async with self._get_as_needed_state_lock():
             self._prune_as_needed_dispense_attempts()
             attempts = self._get_as_needed_attempts()
-            existing = attempts.get(request_id)
-            if existing is not None:
-                reason = (
-                    "as_needed_dispense_outcome_unknown"
-                    if existing.get("status") == "outcome_unknown"
-                    else "duplicate_as_needed_dispense"
-                )
+            if reason := as_needed_block_reason(attempts, request_id):
                 raise DispenseJournalError(f"PRN dispense request is blocked: {reason}")
-            if self.as_needed_dispense_pending:
-                raise DispenseJournalError(
-                    "Another PRN dispense has an unresolved outcome"
-                )
 
             attempts[request_id] = {
                 "status": "outcome_unknown",

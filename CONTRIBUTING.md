@@ -20,6 +20,16 @@ To test `ha-herohealth` against an unpublished local `py-herohealth` checkout wi
 
 Set `HEROHEALTH_LOCAL_PATH=/path/to/py-herohealth` if `py-herohealth` is not located at `../py-herohealth`.
 
+## SDK Dependency Updates & Release Sequencing
+
+`herohealth` (`py-herohealth`) is a standalone third-party Python SDK usable by any Python application; `ha-herohealth` is one downstream consumer.
+
+- **Independent Semantic Versioning**: `py-herohealth` and `ha-herohealth` maintain independent Release Please versions, changelogs, and release cycles (`fix:` patch, `feat:` minor while pre-1.0).
+- **Upstream-First Changes**: Changes to Hero API endpoints, OAuth, WebSocket framing, or safety/journal rules must land in `py-herohealth` first.
+- **Release Sequencing**: Publish and verify the new `herohealth` release on PyPI before updating `ha-herohealth` pins.
+- **Automated Updates**: `.github/workflows/update-herohealth-sdk.yml` (triggered by `repository_dispatch` `herohealth-released`, daily schedule, or `workflow_dispatch`) checks PyPI for a newer stable `herohealth` release, updates `custom_components/hero_health/manifest.json`, `pyproject.toml`, and `uv.lock`, runs the offline validation suite, and opens a reviewable PR without auto-merging.
+- **Manual Updates**: Update `custom_components/hero_health/manifest.json` and `pyproject.toml` to the exact PyPI version (`herohealth==X.Y.Z`), then run `uv lock --upgrade-package herohealth && uv sync --locked && uv run --locked python scripts/check_sdk_pin.py`.
+
 ## Local Validation Contract
 
 The portfolio standard validation interface executes the entire local test, linting, pin consistency, and hygiene contract:

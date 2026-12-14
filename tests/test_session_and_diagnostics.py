@@ -556,7 +556,8 @@ async def test_session_non_persist_paths():
 
     await session.async_save_dispense_id("dose-1")
     assert await session.async_last_dispense_id() is None
-    await session.async_mark_dispense_start_sent("dose-2")
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_dispense_start_sent("dose-2")
     assert await session.async_dispense_outcome_unknown("dose-2") is False
     with pytest.raises(HeroDispenseJournalError):
         await session.async_mark_as_needed_dispense_start_sent("request-id")
@@ -884,3 +885,40 @@ async def test_malformed_timestamp_journal_fails_conservative(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: now_ts + 172801)
     session._prune_dispense_journal()
     assert bad_key not in session.dispense_journal
+
+
+@pytest.mark.asyncio
+async def test_scheduled_journal_preserves_unknown_on_save_failure_and_cancellation():
+    store = FakeStore()
+    session = _make_as_needed_session(store=store)
+    dose = "2099-01-01T12:00:00+00:00"
+
+    # Start-sent failure / cancellation rolls back in-memory start
+    store.fail_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_dispense_start_sent(dose)
+    assert dose not in session.dispense_journal
+
+    store.fail_save = False
+    store.cancel_save = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.async_mark_dispense_start_sent(dose)
+    assert dose not in session.dispense_journal
+
+    # Persist unknown hold cleanly, then fail / cancel completion: hold MUST stay intact
+    store.cancel_save = False
+    await session.async_mark_dispense_start_sent(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+
+    store.fail_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_save_dispense_id(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+    assert session.is_dispense_blocked(dose) == (True, "dispense_outcome_unknown")
+
+    store.fail_save = False
+    store.cancel_save = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.async_save_dispense_id(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+    assert session.is_dispense_blocked(dose) == (True, "dispense_outcome_unknown")
