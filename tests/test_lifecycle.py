@@ -1240,6 +1240,52 @@ async def test_coordinator_normalizes_non_auth_optional_endpoint_failure(hass):
     login.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ({"in_vacation_mode": True}, True),
+        ({"in_vacation_mode": False}, False),
+        ({"in_travel_mode": True, "vacation_mode": True}, None),
+        ({"in_vacation_mode": "false"}, None),
+        ({"in_vacation_mode": 1}, None),
+        ([], None),
+    ],
+)
+async def test_coordinator_reads_explicit_vacation_mode_flag(hass, flags, expected):
+    entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
+    client = LifecycleClient()
+    client.user_flags = AsyncMock(return_value=flags)
+    session = _real_session(
+        client, HeroTokens("valid", "refresh", 3600, 9999999999), SimpleNamespace()
+    )
+
+    data = await HeroCoordinator(hass, entry, session)._async_update_data()
+
+    client.user_flags.assert_awaited_once()
+    assert data["vacation_mode"] is expected
+    assert "flags" not in data
+
+
+async def test_missing_permission_for_flags_keeps_the_other_entities_available(hass):
+    entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
+    client = LifecycleClient()
+    client.user_flags = AsyncMock(side_effect=HeroAuthenticationError("unavailable"))
+    refresh = AsyncMock()
+    login = AsyncMock()
+    session = _real_session(
+        client,
+        HeroTokens("valid", "refresh", 3600, 9999999999),
+        SimpleNamespace(refresh_access_token=refresh, login_with_password=login),
+    )
+
+    data = await HeroCoordinator(hass, entry, session)._async_update_data()
+
+    assert data["vacation_mode"] is None
+    assert data["offline"]["hero_offline"] is False
+    refresh.assert_not_awaited()
+    login.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_session_serializes_concurrent_token_refreshes():
     client = LifecycleClient()
@@ -1307,6 +1353,27 @@ async def test_unload_entry_preserves_runtime_data_when_platforms_fail_unload():
     assert result is False
     assert entry.runtime_data is not None
     assert session.closed is False
+
+
+@pytest.mark.asyncio
+async def test_unload_entry_waits_for_active_dispense():
+    session = FakeSession()
+    coordinator = FakeCoordinator(None, None, session)
+    entry = SimpleNamespace(
+        entry_id="entry",
+        runtime_data=SimpleNamespace(session=session, coordinator=coordinator),
+    )
+    hass = SimpleNamespace(config_entries=FakeEntries([entry]))
+
+    async with coordinator.dispense_lock:
+        unloading = asyncio.create_task(async_unload_entry(hass, entry))
+        await asyncio.sleep(0)
+        assert not unloading.done()
+        assert not session.closed
+
+    assert await unloading
+    assert entry.runtime_data is None
+    assert session.closed
 
 
 @pytest.mark.asyncio

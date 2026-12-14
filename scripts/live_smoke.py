@@ -93,6 +93,9 @@ SAFE_SCHEMA_KEYS = frozenset(
     {
         "config",
         "pills",
+        "hero_pill_id",
+        "max_doses",
+        "in_vacation_mode",
         "dates",
         "times",
         "doses",
@@ -134,6 +137,7 @@ async def async_run() -> list[str]:
     if not email or not password:
         raise LiveSmokeError("HERO_EMAIL and HERO_PASSWORD are required.")
 
+    schema_mode = os.environ.get("HERO_SMOKE_SCHEMA") == "1"
     async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as http:
         tokens = await HeroAuthClient(http).login_with_password(email, password)
         client = HeroCloudClient(http, tokens.access_token)
@@ -148,11 +152,8 @@ async def async_run() -> list[str]:
         doses = await client.home_screen_doses()
         events = await client.get_home_screen_events()
         stats = await client.stats(date.today().isoformat())
-        schedules = (
-            await client.pills_by_schedules()
-            if os.environ.get("HERO_SMOKE_SCHEMA") == "1"
-            else None
-        )
+        schedules = await client.pills_by_schedules() if schema_mode else None
+        flags = await client.user_flags() if schema_mode else None
 
     slots, configured_slots, dose_groups = structural_counts(config, doses)
     report = [
@@ -166,10 +167,11 @@ async def async_run() -> list[str]:
         "Stats: OK",
         "Read-only smoke test completed successfully.",
     ]
-    if os.environ.get("HERO_SMOKE_SCHEMA") == "1":
+    if schema_mode:
         for label, payload in (
             ("offline", offline),
             ("user_status", status),
+            ("user_flags", flags),
             ("last_d2d_config", config),
             ("home_screen_doses", doses),
             ("pills_by_schedules", schedules),

@@ -30,6 +30,12 @@ configured local timezone; offset-bearing timestamps retain their offsets.
 
 ## Physical Device Metadata and Schedule Fallback
 
+- **Vacation mode** reads `in_vacation_mode` from `/frontend/user-flags/`.
+  Android app functions `useCorrectFlags` (11765) and
+  `AllFeaturesContextProvider` (11762) feed this field into the active vacation
+  indicator. The integration accepts explicit Boolean values and leaves the
+  sensor unavailable when the flag is missing, invalid, or the request fails.
+  The schema smoke report includes the field name and type.
 - **Device Registry Metadata**: Serial number, model code, and hardware family are
   read from confirmed `user-status` payload fields (`serial`, `device_manifest.model`,
   `device_manifest.family`). Home Assistant device registry identity remains
@@ -50,3 +56,60 @@ configured local timezone; offset-bearing timestamps retain their offsets.
 - **Android Client Headers**: Mobile handshake headers (`x-hero-client: HeroApp;android-33;3.8.6`,
   `User-Agent: okhttp/4.9.2`) remain unchanged because read-only observation showed
   zero protocol drift.
+
+## As-needed dispense feasibility
+
+Hero documents remote as-needed (PRN) dispensing in its app for administrators.
+The medication must have as-needed dispensing enabled and a configured daily
+limit. [Hero Help Center](https://support.herohealth.com/en/articles/8020033-how-to-dispense-as-needed-prn-outside-schedule)
+
+Scheduled dispense uses Hero's scheduled timestamp for eligibility, preflight,
+start, and duplicate protection. As-needed dispense uses Hero's medication ID
+and requires a fresh preflight with the allowed quantity and passcode status.
+[Eligibility checks](../custom_components/hero_health/dispense.py) · [WebSocket client](../custom_components/hero_health/api/client.py)
+
+The historical Worker checkout was unavailable during this assessment. The
+porting records document scheduled dispense only.
+
+### Android 3.14.0 request format
+
+The Android app uses the front-end WebSocket dispense flow with the
+`unscheduled_dose` type. Medication details passes the selected pill's
+`hero_pill_id` into the dispense flow.
+
+| WebSocket message `type` | Payload fields for as-needed dispense |
+| --- | --- |
+| `dispense_frontend_preflight_check` | `type` set to `unscheduled_dose`, `account_id`, `hero_pill_id` |
+| `dispense_frontend_start` | `dispense_type` set to `unscheduled_dose`, `account_id`, `hero_pill_id`, `qty`, `passcode` |
+
+The app reads `status`, `required_passcode`, and `max_unscheduled_qty` from
+`dispense_frontend_preflight_status`. It uses the response to decide whether to
+proceed, prompt for a passcode, and constrain the quantity selector. It listens
+for `dispense_frontend_started` and `dispense_frontend_completed` after start.
+
+Static evidence comes from the signed `com.herohealth.heroconnect` base APK,
+version `3.14.0` and build `1733738679`. Its SHA-256 is
+`5332491854015d90dd37e2371869f9ac479d4c38a387f590fa0ae51c7b7bb8e2`.
+In `assets/index.android.bundle` (Hermes bytecode v98),
+`AppDispenseStateMachineContextProvider` (function 19561) defines the preflight
+and start senders (functions 35363 and 35364). `createDispenseMachine` (function
+19740) handles the response. [APK listing](https://androidpot.net/apps/com.herohealth.heroconnect/download/1733738679)
+
+The app's normal medication-details path uses `getDayToDayPills` (function
+33533), which reads `/frontend/last-d2d-config/`. `BaseMedicationDetailsContainer`
+(21576) selects the pill by slot, and `useSetMedicationDetailsScreenDispenseMachine`
+(21577) reads its `hero_pill_id`. The integration resolves that ID from its fresh
+dispenser inventory and preserves its original JSON type. The safe schema report
+shows the field's presence and type when Hero supplies it. Server acceptance
+and device rollout remain unverified by the offline tests.
+
+`MedicationDetailsView` (21580) uses `max_doses` to gate its as-needed control
+for a stored medication. Button discovery requires a loaded slot, a stable
+`hero_pill_id`, and a positive integer `max_doses` in the inventory. A button
+requests one pill and rechecks its medication on a fresh snapshot before
+running Hero's preflight.
+
+Both actions share the connection's dispense lock. The as-needed journal stores
+Home Assistant request IDs, timestamps, and outcomes. Handled request IDs are
+retained for 48 hours. An uncertain outcome holds remote dispensing until an
+administrator verifies the dispenser and acknowledges the outcome.

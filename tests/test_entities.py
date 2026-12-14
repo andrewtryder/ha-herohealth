@@ -15,6 +15,7 @@ from custom_components.hero_health.binary_sensor import (
     ConnectivitySensor,
     DispenseAvailableSensor,
     SlotLowSensor,
+    VacationModeSensor,
 )
 from custom_components.hero_health.button import DispenseScheduledDoseButton
 from custom_components.hero_health.coordinator import HeroCoordinator
@@ -149,6 +150,16 @@ def test_unique_id_stability_across_recreated_config_entry():
     coord_fallback = FakeCoordinator(entry_id="fallback_entry", unique_id=None)
     fallback_entity = HeroEntity(coord_fallback, "test_key")
     assert fallback_entity.unique_id == "fallback_entry_test_key"
+
+
+def test_slot_sensor_exposes_reported_medication_id_without_recording_it():
+    coordinator = FakeCoordinator()
+    medication = coordinator.data["medications"][0]
+    slot = SlotSensor(coordinator, medication["slot"])
+    assert "hero_pill_id" not in slot.extra_state_attributes
+    medication["hero_pill_id"] = 123
+    assert slot.extra_state_attributes["hero_pill_id"] == "123"
+    assert "hero_pill_id" in slot._unrecorded_attributes
 
 
 @pytest.mark.asyncio
@@ -358,8 +369,26 @@ async def test_binary_sensor_setup_entry():
     entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
     added = []
     await async_setup_binary_entry(None, entry, added.extend)
-    assert len(added) == 12
+    assert len(added) == 13
     assert any(isinstance(entity, DispenseAvailableSensor) for entity in added)
+    assert any(isinstance(entity, VacationModeSensor) for entity in added)
+
+
+def test_vacation_mode_sensor_reports_known_state_and_availability():
+    coordinator = FakeCoordinator()
+    sensor = VacationModeSensor(coordinator)
+    assert sensor.is_on is None
+    assert not sensor.available
+
+    coordinator.data["vacation_mode"] = False
+    assert sensor.available
+    assert sensor.is_on is False
+
+    coordinator.data["vacation_mode"] = True
+    assert sensor.available
+    assert sensor.is_on is True
+    coordinator.last_update_success = False
+    assert not sensor.available
 
 
 @pytest.mark.asyncio

@@ -59,6 +59,7 @@ async def test_async_run_uses_only_approved_read_only_calls(monkeypatch):
             )
             self.check_hero_offline = AsyncMock(return_value={})
             self.user_status = AsyncMock(return_value={})
+            self.user_flags = AsyncMock(return_value={"in_vacation_mode": True})
             self.last_d2d_config = AsyncMock(return_value={"config": {"pills": []}})
             self.home_screen_doses = AsyncMock(return_value={"dates": []})
             self.pills_by_schedules = AsyncMock(return_value={})
@@ -98,6 +99,9 @@ async def test_async_run_uses_only_approved_read_only_calls(monkeypatch):
     assert client.pills_by_schedules.await_count == (
         1 if os.environ.get("HERO_SMOKE_SCHEMA") == "1" else 0
     )
+    assert client.user_flags.await_count == client.pills_by_schedules.await_count
+    if client.user_flags.await_count:
+        assert "  in_vacation_mode: bool" in report
     assert client.get_home_screen_events.await_count == 1
     assert client.stats.await_count == 1
     assert "Read-only smoke test completed successfully." in report
@@ -109,14 +113,22 @@ def test_schema_lines_never_render_private_values_or_keys():
         live_smoke.schema_lines(
             {
                 "device": {"serial": "private-serial"},
+                "pills": [{"hero_pill_id": "private-pill-id", "max_doses": 12345}],
+                "in_vacation_mode": True,
                 "private-key": {"name": "private-med"},
             }
         )
     )
     assert "private-serial" not in report
     assert "private-med" not in report
+    assert "private-pill-id" not in report
+    assert "12345" not in report
+    assert "True" not in report
     assert "private-key" not in report
     assert "device.serial: str" in report
+    assert "pills[].hero_pill_id: str" in report
+    assert "pills[].max_doses: int" in report
+    assert "in_vacation_mode: bool" in report
 
 
 def test_schema_lines_inspect_all_list_entries():

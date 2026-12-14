@@ -1,4 +1,4 @@
-"""Pure, shared safety evaluation for scheduled-dose dispensing."""
+"""Shared safety checks for Hero dispensing."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from typing import Any
 
-from .const import DISPENSE_EARLY_WINDOW, DISPENSE_LATE_WINDOW
+from .const import ATTR_HERO_PILL_ID, DISPENSE_EARLY_WINDOW, DISPENSE_LATE_WINDOW
 from .entity import parse_hero_datetime
 
 
@@ -29,8 +29,13 @@ def evaluate_dispense_eligibility(
     requested: str | None = None,
     journal: Mapping[str, Any] | None = None,
     device_tz: tzinfo | None = None,
+    *,
+    as_needed_dispense_pending: bool = False,
 ) -> DispenseEligibility:
     """Find the earliest Hero-approved dose currently inside the safety window."""
+    if as_needed_dispense_pending:
+        return DispenseEligibility(False, reason="as_needed_dispense_outcome_unknown")
+
     candidates: list[tuple[datetime, str]] = []
     next_scheduled: tuple[datetime, str] | None = None
     journal_blocked_reason: str | None = None
@@ -104,3 +109,52 @@ def evaluate_dispense_eligibility(
             reason="not_eligible",
         )
     return DispenseEligibility(False, reason="not_eligible")
+
+
+def hero_pill_id_text(value: Any) -> str | None:
+    """Use a stable text label for a Hero medication identifier."""
+    if type(value) is int and value > 0:
+        return str(value)
+    if isinstance(value, str) and value and value == value.strip():
+        return value
+    return None
+
+
+def find_loaded_pill(medications: Any, requested: Any) -> dict[str, Any] | None:
+    """Resolve an exact medication ID in a unique physical slot."""
+    requested_id = hero_pill_id_text(requested)
+    if requested_id is None or not isinstance(medications, list):
+        return None
+    matches = [
+        pill
+        for pill in medications
+        if isinstance(pill, dict)
+        and hero_pill_id_text(pill.get(ATTR_HERO_PILL_ID)) == requested_id
+    ]
+    if len(matches) != 1:
+        return None
+    pill = matches[0]
+    slot = pill.get("slot")
+    if type(slot) is not int or slot < 1 or pill.get("stored_in_hero") is False:
+        return None
+    if (
+        sum(isinstance(med, dict) and med.get("slot") == slot for med in medications)
+        != 1
+    ):
+        return None
+    return pill
+
+
+def is_as_needed_enabled(pill: dict[str, Any]) -> bool:
+    """Check whether Hero's inventory reports an as-needed pill allowance."""
+    max_doses = pill.get("max_doses")
+    return (
+        pill.get("stored_in_hero", True) is True
+        and type(max_doses) is int
+        and max_doses > 0
+    )
+
+
+def has_unknown_scheduled_dispense(journal: Mapping[str, Any]) -> bool:
+    """Check whether the scheduled-dose journal has an unresolved start."""
+    return any(record.get("status") == "outcome_unknown" for record in journal.values())

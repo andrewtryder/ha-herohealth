@@ -77,6 +77,9 @@
       "connectivity": {
         "name": "Dispenser connectivity"
       },
+      "vacation_mode": {
+        "name": "Vacation mode"
+      },
       "dispense_available": {
         "name": "Dispense available"
       },
@@ -113,6 +116,9 @@
     "button": {
       "dispense_scheduled_dose": {
         "name": "Dispense scheduled dose"
+      },
+      "dispense_as_needed": {
+        "name": "Dispense 1 pill of {medication} (slot {slot})"
       }
     },
     "event": {
@@ -154,6 +160,42 @@
           "description": "Optional Hero scheduled-dose datetime to require."
         }
       }
+    },
+    "dispense_as_needed": {
+      "name": "Dispense as-needed medication",
+      "description": "Request a confirmed, Hero-approved as-needed dispense for one loaded medication.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Hero Health connection",
+          "description": "The Hero Health connection to use."
+        },
+        "hero_pill_id": {
+          "name": "Hero medication ID",
+          "description": "The hero_pill_id attribute of the medication's slot sensor. Verify the medication name in that slot."
+        },
+        "quantity": {
+          "name": "Quantity",
+          "description": "The number of pills to request. Hero preflight determines the allowed maximum."
+        },
+        "confirm": {
+          "name": "Confirm dispense",
+          "description": "Confirm the selected medication and quantity before dispensing."
+        }
+      }
+    },
+    "acknowledge_as_needed_dispense": {
+      "name": "Acknowledge as-needed dispense outcome",
+      "description": "Clear the remote dispense hold after checking the dispenser and verifying the outcome.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Hero Health connection",
+          "description": "The Hero Health connection to use."
+        },
+        "confirm": {
+          "name": "Confirm outcome checked",
+          "description": "Confirm that you checked the dispenser and verified whether the previous dispense occurred."
+        }
+      }
     }
   },
   "exceptions": {
@@ -183,6 +225,36 @@
     },
     "dispense_outcome_unknown": {
       "message": "Hero may have started this dose but did not confirm completion. Verify the dispenser state before trying again."
+    },
+    "as_needed_confirmation_required": {
+      "message": "Explicit confirmation is required for this action."
+    },
+    "as_needed_medication_unavailable": {
+      "message": "The requested medication is unavailable for as-needed dispensing. Check its slot and as-needed settings in the Hero app."
+    },
+    "dispense_in_progress": {
+      "message": "A Hero dispense action is already in progress. Check its result before pressing the button again."
+    },
+    "as_needed_dispense_rejected": {
+      "message": "Hero could not approve the as-needed dispense. Check the medication's dispense settings and dispenser status in the Hero app."
+    },
+    "as_needed_preflight_unverified": {
+      "message": "Hero did not confirm the as-needed dispense limits and passcode requirements."
+    },
+    "as_needed_passcode_required": {
+      "message": "Hero requires a dispense passcode. Dispense this medication through the Hero app or dispenser."
+    },
+    "as_needed_quantity_exceeds_max": {
+      "message": "The requested quantity exceeds the maximum Hero allows for this dispense."
+    },
+    "as_needed_dispense_outcome_unknown": {
+      "message": "Hero did not confirm the as-needed dispense outcome. Check the dispenser and acknowledge the outcome before dispensing again."
+    },
+    "duplicate_as_needed_dispense": {
+      "message": "This as-needed dispense request has already been handled."
+    },
+    "dispense_journal_unavailable": {
+      "message": "Home Assistant could not save the dispense record. Check the dispenser before trying again."
     },
     "admin_required": {
       "message": "Administrator privileges are required to dispense medication remotely."
