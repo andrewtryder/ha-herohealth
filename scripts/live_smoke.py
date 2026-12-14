@@ -8,20 +8,13 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import date
-from pathlib import Path
 from typing import Any
 
-# Running this file directly makes Python use ``scripts/`` as ``sys.path[0]``.
-# Add the repository root so the actual integration API classes can be imported.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 import aiohttp
-
-from custom_components.hero_health.api.auth import HeroAuthClient
-from custom_components.hero_health.api.client import HeroCloudClient
-from custom_components.hero_health.api.exceptions import (
+from herohealth import (
+    AsyncHeroClient,
+    AuthError,
     HeroApiError,
-    HeroAuthenticationError,
     HeroConnectionError,
     HeroError,
 )
@@ -139,21 +132,29 @@ async def async_run() -> list[str]:
 
     schema_mode = os.environ.get("HERO_SMOKE_SCHEMA") == "1"
     async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as http:
-        tokens = await HeroAuthClient(http).login_with_password(email, password)
-        client = HeroCloudClient(http, tokens.access_token)
-        accounts = _accounts_from_response(await client.caregiver_patient_list())
+        client = AsyncHeroClient(
+            email=email,
+            password=password,
+            session=http,
+            auth_session=http,
+            persist_tokens=False,
+            load_dotenv=False,
+            use_env=False,
+        )
+        await client.ensure_auth()
+        accounts = await client.discover_accounts()
         client.account_id = select_account_id(
             accounts, os.environ.get("HERO_ACCOUNT_ID")
         )
 
-        offline = await client.check_hero_offline()
-        status = await client.user_status()
-        config = await client.last_d2d_config()
-        doses = await client.home_screen_doses()
-        events = await client.get_home_screen_events()
-        stats = await client.stats(date.today().isoformat())
-        schedules = await client.pills_by_schedules() if schema_mode else None
-        flags = await client.user_flags() if schema_mode else None
+        offline = await client.device.check_offline()
+        status = await client.user.status()
+        config = await client.device.last_d2d_config()
+        doses = await client.home.doses()
+        events = await client.home.events()
+        stats = await client.insights.stats(date=date.today().isoformat())
+        schedules = await client.meds.pills_by_schedules() if schema_mode else None
+        flags = await client.user.flags() if schema_mode else None
 
     slots, configured_slots, dose_groups = structural_counts(config, doses)
     report = [
@@ -188,7 +189,7 @@ def main() -> int:
     try:
         for line in asyncio.run(async_run()):
             print(line)
-    except HeroAuthenticationError:
+    except AuthError:
         print("Live smoke test failed: Hero authentication failed.", file=sys.stderr)
         return 1
     except HeroConnectionError:

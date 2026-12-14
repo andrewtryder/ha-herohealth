@@ -43,8 +43,9 @@ command -v uv >/dev/null 2>&1 || { echo "Error: uv is required but not installed
 uv sync --locked
 uv run --locked python -c 'import sys; assert sys.version_info >= (3, 14, 2), "Python 3.14.2 or newer is required"; print(sys.version)'
 
-echo "==> [2/6] Verifying dependency lockfile freshness"
+echo "==> [2/6] Verifying dependency lockfile and SDK pin consistency"
 uv lock --check
+uv run --locked python scripts/check_sdk_pin.py
 
 echo "==> [3/6] Running pre-commit hooks on all files"
 uv run --locked pre-commit run --all-files

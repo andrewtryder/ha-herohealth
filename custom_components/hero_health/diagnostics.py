@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -34,9 +33,7 @@ async def async_get_config_entry_diagnostics(
             "session_cached": tokens is not None,
             "can_refresh": bool(getattr(tokens, "refresh_token", None)),
             "session_expired": (
-                time.time() >= tokens.created_at + tokens.expires_in
-                if tokens is not None
-                else None
+                tokens.is_expired(leeway=0.0) if tokens is not None else None
             ),
         },
         "entry": {

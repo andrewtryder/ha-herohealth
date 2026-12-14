@@ -31,7 +31,7 @@ class SecurityMockSession:
     async def async_execute(self, operation):
         self.execute_called += 1
         fake_client = SimpleNamespace(
-            dispense_scheduled_dose=AsyncMock(return_value={"status": "dispensed"})
+            dispense_scheduled_ws=AsyncMock(return_value={"status": "dispensed"})
         )
         return await operation(fake_client)
 

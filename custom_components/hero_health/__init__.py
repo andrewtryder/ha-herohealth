@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import voluptuous as vol
+from herohealth import (
+    AsNeededDispenseDenied,
+    AuthError,
+    DispenseError,
+    DispenseJournalError,
+    DispenseOutcomeUnknown,
+    HeroConnectionError,
+    HeroError,
+)
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_CONFIG_ENTRY_ID as HA_ATTR_CONFIG_ENTRY_ID
 from homeassistant.core import Context, HomeAssistant, ServiceCall
@@ -17,14 +26,6 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
-from .api.exceptions import (
-    HeroAsNeededDispenseDenied,
-    HeroAuthenticationError,
-    HeroConnectionError,
-    HeroDispenseError,
-    HeroDispenseOutcomeUnknown,
-    HeroError,
-)
 from .const import (
     ATTR_CONFIRM,
     ATTR_HERO_PILL_ID,
@@ -45,7 +46,7 @@ from .dispense import (
     has_unknown_scheduled_dispense,
     is_as_needed_enabled,
 )
-from .session import HeroDispenseJournalError, HeroSession
+from .session import HeroSession
 
 type HeroHealthConfigEntry = ConfigEntry[HeroHealthRuntimeData]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -172,7 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeroHealthConfigEntry) -
         await coordinator.async_config_entry_first_refresh()
         if coordinator.device_tz is not None:
             session.device_tz = coordinator.device_tz
-    except HeroAuthenticationError as err:
+    except AuthError as err:
         await session.async_close()
         raise ConfigEntryAuthFailed(
             translation_domain=DOMAIN, translation_key="authentication_required"
@@ -224,7 +225,6 @@ def _require_confirmation(confirm: bool) -> None:
 
 
 async def _async_refresh_for_dispense(coordinator: HeroCoordinator) -> None:
-    # Dispense actions must use a fresh snapshot, even during a debounced refresh.
     await coordinator.async_refresh()
     if not coordinator.last_update_success:
         raise HomeAssistantError(
@@ -238,7 +238,6 @@ async def _async_refresh_after_dispense(coordinator: HeroCoordinator) -> None:
     try:
         await coordinator.async_request_refresh()
     except Exception:
-        # A refresh error does not change the result of the dispense attempt.
         pass
 
 
@@ -316,30 +315,31 @@ async def async_dispense_as_needed(
             )
         try:
             await session.async_execute(
-                lambda client: client.dispense_as_needed(
+                lambda client: client.dispense_as_needed_ws(
                     pill[ATTR_HERO_PILL_ID],
                     quantity,
+                    dry_run=False,
                     on_start_sent=lambda: (
                         session.async_mark_as_needed_dispense_start_sent(request_id)
                     ),
                 )
             )
             await session.async_complete_as_needed_dispense(request_id)
-        except HeroDispenseOutcomeUnknown as err:
+        except DispenseOutcomeUnknown as err:
             await _async_refresh_after_dispense(coordinator)
             raise HomeAssistantError(
                 _AS_NEEDED_OUTCOME_MESSAGE,
                 translation_domain=DOMAIN,
                 translation_key=_AS_NEEDED_OUTCOME_UNKNOWN,
             ) from err
-        except HeroAsNeededDispenseDenied as err:
+        except AsNeededDispenseDenied as err:
             raise ServiceValidationError(
                 str(err), translation_domain=DOMAIN, translation_key=err.reason
             ) from err
-        except HeroDispenseJournalError as err:
+        except DispenseJournalError as err:
             await _async_refresh_after_dispense(coordinator)
             raise _dispense_journal_unavailable() from err
-        except HeroDispenseError as err:
+        except DispenseError as err:
             raise ServiceValidationError(
                 "Hero could not approve the as-needed dispense",
                 translation_domain=DOMAIN,
@@ -351,7 +351,7 @@ async def async_dispense_as_needed(
                 translation_domain=DOMAIN,
                 translation_key="connection_failure",
             ) from err
-        except HeroAuthenticationError as err:
+        except AuthError as err:
             raise HomeAssistantError(
                 "Hero authentication is required",
                 translation_domain=DOMAIN,
@@ -371,7 +371,7 @@ async def _async_acknowledge_as_needed_dispense(
             acknowledged = (
                 await coordinator.session.async_acknowledge_as_needed_dispense()
             )
-        except HeroDispenseJournalError as err:
+        except DispenseJournalError as err:
             raise _dispense_journal_unavailable() from err
         if acknowledged:
             await _async_refresh_after_dispense(coordinator)
@@ -438,8 +438,9 @@ async def async_dispense_dose(
         selected = evaluation.scheduled_datetime
         try:
             await coordinator.session.async_execute(
-                lambda client: client.dispense_scheduled_dose(
+                lambda client: client.dispense_scheduled_ws(
                     selected,
+                    dry_run=False,
                     on_start_sent=(
                         lambda: coordinator.session.async_mark_dispense_start_sent(
                             selected
@@ -447,7 +448,7 @@ async def async_dispense_dose(
                     ),
                 )
             )
-        except HeroDispenseOutcomeUnknown as err:
+        except DispenseOutcomeUnknown as err:
             await _async_refresh_after_dispense(coordinator)
             raise HomeAssistantError(
                 "Hero may have started dispensing but did not confirm completion; "
@@ -461,7 +462,7 @@ async def async_dispense_dose(
                 translation_domain=DOMAIN,
                 translation_key="connection_failure",
             ) from err
-        except HeroAuthenticationError as err:
+        except AuthError as err:
             raise HomeAssistantError(
                 "Hero authentication is required",
                 translation_domain=DOMAIN,

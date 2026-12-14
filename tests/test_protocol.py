@@ -7,21 +7,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from custom_components.hero_health import _find_eligible_dose
-from custom_components.hero_health.api.auth import parse_login_fields, pkce_challenge
 from custom_components.hero_health.entity import is_low_medication, parse_hero_datetime
-
-
-def test_pkce_challenge_rfc_vector():
-    assert (
-        pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
-        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-    )
-
-
-def test_login_fields_from_attribute_order():
-    html = '<input value="c" type="hidden" name="csrfmiddlewaretoken">'
-    html += '<input name="visitor_id" value="v">'
-    assert parse_login_fields(html) == ("c", "v")
 
 
 @pytest.mark.parametrize("value", ["low", "alert", "empty"])
@@ -122,13 +108,28 @@ def test_eligible_dose_requires_time_to_take_and_is_deterministic(monkeypatch):
                         "scheduled_datetime": earlier,
                         "doses": [{"state": "time_to_take"}],
                     },
-                    {
-                        "scheduled_datetime": "invalid",
-                        "doses": [{"state": "time_to_take"}],
-                    },
                     {"scheduled_datetime": later, "doses": [{"state": "taken"}]},
                 ]
             }
         ]
     }
     assert _find_eligible_dose(home, None) == earlier
+
+    malformed = {
+        "dates": [
+            {
+                "times": [
+                    {
+                        "scheduled_datetime": earlier,
+                        "doses": [{"state": "time_to_take"}],
+                    },
+                    {
+                        "scheduled_datetime": "invalid",
+                        "doses": [{"state": "time_to_take"}],
+                    },
+                ]
+            }
+        ]
+    }
+    with pytest.raises(ServiceValidationError):
+        _find_eligible_dose(malformed, None)
