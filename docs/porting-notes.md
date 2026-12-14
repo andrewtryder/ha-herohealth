@@ -21,6 +21,23 @@ The HeroConnect REST endpoints, OAuth PKCE/refresh protocol, account discovery, 
 - `custom_components/hero_health/session.py`: `HAStoreAdapter` (wrapping HA's `Store` and per-entry asyncio storage lock) and `HeroSession` (owning the isolated `async_create_clientsession(..., cookie_jar=aiohttp.CookieJar(), auto_cleanup=False)` lifecycle).
 - `custom_components/hero_health/dispense.py`, `schedule.py`, `dose_events.py`, `entity.py`: thin Home Assistant timezone (`dt_util.get_default_time_zone()`) wrappers over `herohealth.eligibility`, `herohealth.schedule`, `herohealth.events`, and `herohealth.models`.
 
+## Dependency boundaries
+
+The supported Home Assistant baseline is 2026.8.3. The integration manifest
+pins `herohealth==0.3.0`; Home Assistant supplies its own runtime and shared
+dependencies, so the SDK's dependency ranges must also be compatible with the
+versions in that baseline. The standalone SDK declares `aiohttp>=3.14.0,<4`,
+`httpx>=0.28.1,<1`, `python-dotenv>=1.2.4,<2`, `websockets>=17.4,<18`, and
+`filelock>=4.3.1,<5`. These are SDK runtime requirements, not additional direct
+integration manifest requirements.
+
+The integration's development environment separately pins pytest, the Home
+Assistant custom-component test package, Ruff, pre-commit, and other test
+tools in `pyproject.toml` and `uv.lock`. Those development dependencies are not
+installed by the integration manifest. The SDK has its own optional development
+dependencies and independently tests its minimum and latest supported runtime
+dependencies; those test tools are not SDK runtime requirements.
+
 Protocol discovery must use the read-only `HERO_SMOKE_SCHEMA=1 scripts/live-smoke` tool (backed by `herohealth.AsyncHeroClient`). It reports response shape only and must never be extended to invoke dispense or any mutation endpoint.
 
 The Worker explicit-account query-string bug is corrected: account selection is sent
