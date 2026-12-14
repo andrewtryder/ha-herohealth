@@ -33,6 +33,8 @@ jobs:
           cache-dependency-glob: "uv.lock"
       - name: Verify lockfile freshness
         run: uv lock --check
+      - name: Verify SDK pin consistency
+        run: uv run --locked python scripts/check_sdk_pin.py
       - name: Install dependencies
         run: uv sync --locked
       - name: Verify baseline versions

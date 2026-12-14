@@ -1,0 +1,146 @@
+name: Update herohealth SDK
+on:
+  schedule:
+    - cron: "15 7 * * *"
+  repository_dispatch:
+    types: [herohealth-released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional explicit herohealth version from PyPI
+        type: string
+        default: ""
+permissions: {}
+concurrency:
+  group: update-herohealth-sdk
+  cancel-in-progress: false
+jobs:
+  update-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Check PyPI for newer herohealth release
+        id: check
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          manifest_path = Path("custom_components/hero_health/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          current = next(
+              r.split("==", 1)[1]
+              for r in manifest["requirements"]
+              if r.startswith("herohealth==")
+          )
+
+          with urllib.request.urlopen("https://pypi.org/pypi/herohealth/json", timeout=20) as resp:
+              data = json.load(resp)
+
+          requested = os.environ.get("REQUESTED_VERSION", "").strip()
+          if requested:
+              target = requested
+              if target not in data.get("releases", {}) or not data["releases"][target]:
+                  raise SystemExit(f"Requested version {target} not available on PyPI")
+          else:
+              target = data["info"]["version"]
+
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", target):
+              print(f"Skipping non-stable PyPI version {target}")
+              target = current
+          elif any(f.get("yanked", False) for f in data["releases"].get(target, [])):
+              raise SystemExit(f"Release {target} is yanked on PyPI")
+
+          changed = tuple(int(x) for x in target.split(".")) > tuple(int(x) for x in current.split("."))
+          if requested and target != current:
+              changed = True
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"current={current}\n")
+              fh.write(f"target={target}\n")
+              fh.write(f"changed={'true' if changed else 'false'}\n")
+          PY
+      - name: Update pin, lockfile, and validate
+        if: steps.check.outputs.changed == 'true'
+        env:
+          TARGET_VERSION: ${{ steps.check.outputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          target = os.environ["TARGET_VERSION"]
+          manifest_path = Path("custom_components/hero_health/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["requirements"] = [
+              f"herohealth=={target}" if r.startswith("herohealth==") else r
+              for r in manifest["requirements"]
+          ]
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          pyproject_path = Path("pyproject.toml")
+          text = pyproject_path.read_text(encoding="utf-8")
+          updated = re.sub(
+              r'"herohealth==[0-9]+\.[0-9]+\.[0-9]+"',
+              f'"herohealth=={target}"',
+              text,
+          )
+          pyproject_path.write_text(updated, encoding="utf-8")
+          PY
+          uv lock --upgrade-package herohealth
+          uv sync --locked
+          uv run --locked python scripts/check_sdk_pin.py
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+          uv run --locked pytest --disable-socket --allow-unix-socket
+      - name: Open dependency update pull request
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ steps.check.outputs.target }}
+          CURRENT_VERSION: ${{ steps.check.outputs.current }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          BRANCH="deps/herohealth-${TARGET_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add custom_components/hero_health/manifest.json pyproject.toml uv.lock
+          git commit -m "build(deps): update herohealth to ${TARGET_VERSION}"
+          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${BRANCH}"
+          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          BODY=$(cat <<EOF
+          Updates \`herohealth\` from \`${CURRENT_VERSION}\` to \`${TARGET_VERSION}\`.
+
+          - Upstream release: https://github.com/andrewtryder/py-herohealth/releases/tag/v${TARGET_VERSION}
+          - Upstream changelog: https://github.com/andrewtryder/py-herohealth/blob/main/CHANGELOG.md
+          - PyPI package: https://pypi.org/project/herohealth/${TARGET_VERSION}/
+
+          Updated \`custom_components/hero_health/manifest.json\`, \`pyproject.toml\`, and \`uv.lock\` together and ran the full Home Assistant offline validation suite.
+          EOF
+          )
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "build(deps): update herohealth to ${TARGET_VERSION}" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "build(deps): update herohealth to ${TARGET_VERSION}" --body "$BODY"
+          fi
