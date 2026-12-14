@@ -6,6 +6,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import voluptuous as vol
+from herohealth import (
+    AsNeededDispenseDenied,
+    AuthError,
+    DispenseError,
+    DispenseOutcomeUnknown,
+    HeroConnectionError,
+    RateLimitError,
+)
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.components.button import DATA_COMPONENT as BUTTON_COMPONENT
 from homeassistant.config_entries import ConfigEntryState
@@ -20,13 +28,6 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hero_health import async_setup
-from custom_components.hero_health.api.exceptions import (
-    HeroAsNeededDispenseDenied,
-    HeroAuthenticationError,
-    HeroConnectionError,
-    HeroDispenseError,
-    HeroDispenseOutcomeUnknown,
-)
 from custom_components.hero_health.binary_sensor import DispenseAvailableSensor
 from custom_components.hero_health.button import (
     async_setup_entry as async_setup_buttons,
@@ -48,7 +49,7 @@ async def as_needed(hass):
     entry.mock_state(hass, ConfigEntryState.LOADED)
     session = HeroSession(hass, entry.entry_id, "test@example.invalid", "fake", "fake")
     session._store.async_save = AsyncMock(wraps=session._store.async_save)
-    client = SimpleNamespace(dispense_as_needed=AsyncMock())
+    client = SimpleNamespace(dispense_as_needed_ws=AsyncMock())
 
     async def execute(operation):
         return await operation(client)
@@ -105,15 +106,15 @@ async def as_needed(hass):
 
 
 async def test_as_needed_refreshes_and_persists_before_start(as_needed):
-    async def dispense(pill_id, quantity, *, on_start_sent):
-        assert (pill_id, quantity) == (123, 1)
+    async def dispense(pill_id, quantity, *, dry_run, confirm, on_start_sent):
+        assert (pill_id, quantity, dry_run, confirm) == (123, 1, False, True)
         as_needed.coordinator.async_refresh.assert_awaited_once()
         await on_start_sent()
         assert as_needed.session.as_needed_dispense_pending
         as_needed.session._store.async_save.assert_awaited_once()
         return {"success": True, "status": "completed"}
 
-    as_needed.client.dispense_as_needed.side_effect = dispense
+    as_needed.client.dispense_as_needed_ws.side_effect = dispense
     first, second = await asyncio.gather(
         as_needed.call(), as_needed.call(), return_exceptions=True
     )
@@ -122,7 +123,7 @@ async def test_as_needed_refreshes_and_persists_before_start(as_needed):
     assert second.translation_key == "duplicate_as_needed_dispense"
     assert not as_needed.session.as_needed_dispense_pending
     as_needed.coordinator.async_request_refresh.assert_awaited_once()
-    as_needed.client.dispense_as_needed.assert_awaited_once()
+    as_needed.client.dispense_as_needed_ws.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -141,7 +142,7 @@ async def test_as_needed_actions_require_admin_and_confirmation(
     assert exc.value.translation_key == "as_needed_confirmation_required"
     as_needed.coordinator.async_refresh.assert_not_awaited()
     as_needed.session._store.async_save.assert_not_awaited()
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
 
 @pytest.mark.parametrize("quantity", [0, -1, True, 1.5, "1"])
@@ -171,7 +172,7 @@ async def test_as_needed_requires_exact_loaded_medication(
     with pytest.raises(ServiceValidationError) as exc:
         await as_needed.call(hero_pill_id=pill_id)
     assert exc.value.translation_key == "as_needed_medication_unavailable"
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
 
 async def test_as_needed_refresh_failure_blocks_dispense(as_needed):
@@ -179,21 +180,22 @@ async def test_as_needed_refresh_failure_blocks_dispense(as_needed):
     with pytest.raises(HomeAssistantError) as exc:
         await as_needed.call()
     assert exc.value.translation_key == "dose_state_unavailable"
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
     ("error", "translation_key"),
     [
         (HeroConnectionError, "connection_failure"),
-        (HeroAuthenticationError, "authentication_required"),
-        (HeroDispenseError, "as_needed_dispense_rejected"),
+        (RateLimitError, "connection_failure"),
+        (AuthError, "authentication_required"),
+        (DispenseError, "as_needed_dispense_rejected"),
     ],
 )
 async def test_as_needed_errors_before_start_leave_no_hold(
     as_needed, error, translation_key
 ):
-    as_needed.client.dispense_as_needed.side_effect = error("failure")
+    as_needed.client.dispense_as_needed_ws.side_effect = error("failure")
     with pytest.raises(HomeAssistantError) as exc:
         await as_needed.call()
     assert exc.value.translation_key == translation_key
@@ -201,7 +203,7 @@ async def test_as_needed_errors_before_start_leave_no_hold(
 
 
 async def test_as_needed_passcode_requirement_has_actionable_error(as_needed):
-    as_needed.client.dispense_as_needed.side_effect = HeroAsNeededDispenseDenied(
+    as_needed.client.dispense_as_needed_ws.side_effect = AsNeededDispenseDenied(
         "as_needed_passcode_required", "Hero requires a passcode"
     )
     with pytest.raises(ServiceValidationError) as exc:
@@ -211,11 +213,13 @@ async def test_as_needed_passcode_requirement_has_actionable_error(as_needed):
 
 
 async def test_as_needed_unknown_outcome_blocks_both_dispense_actions(as_needed):
-    async def interrupted(*_args, on_start_sent):
+    async def interrupted(*_args, dry_run, confirm, on_start_sent):
+        assert dry_run is False
+        assert confirm is True
         await on_start_sent()
-        raise HeroDispenseOutcomeUnknown("completion missing")
+        raise DispenseOutcomeUnknown("completion missing")
 
-    as_needed.client.dispense_as_needed.side_effect = interrupted
+    as_needed.client.dispense_as_needed_ws.side_effect = interrupted
     sensor = DispenseAvailableSensor(as_needed.coordinator)
     assert sensor.is_on
     with pytest.raises(HomeAssistantError) as exc:
@@ -228,7 +232,7 @@ async def test_as_needed_unknown_outcome_blocks_both_dispense_actions(as_needed)
         with pytest.raises(ServiceValidationError) as exc:
             await as_needed.call(service, context=another_context)
         assert exc.value.translation_key == "as_needed_dispense_outcome_unknown"
-    as_needed.client.dispense_as_needed.assert_awaited_once()
+    as_needed.client.dispense_as_needed_ws.assert_awaited_once()
 
     await as_needed.call(SERVICE_ACKNOWLEDGE_AS_NEEDED_DISPENSE)
     assert sensor.is_on
@@ -243,14 +247,16 @@ async def test_unknown_scheduled_outcome_blocks_as_needed_dispense(as_needed):
     with pytest.raises(ServiceValidationError) as exc:
         await as_needed.call()
     assert exc.value.translation_key == "dispense_outcome_unknown"
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
 
 @pytest.mark.parametrize("write_error", [True, False])
 async def test_as_needed_journal_write_failure_blocks_start(as_needed, write_error):
     started = Mock()
 
-    async def dispense(*_args, on_start_sent):
+    async def dispense(*_args, dry_run, confirm, on_start_sent):
+        assert dry_run is False
+        assert confirm is True
         await on_start_sent()
         started()
 
@@ -258,7 +264,7 @@ async def test_as_needed_journal_write_failure_blocks_start(as_needed, write_err
         as_needed.session._store.async_save.side_effect = OSError("unable to write")
     else:
         as_needed.session._store.async_save.return_value = None
-    as_needed.client.dispense_as_needed.side_effect = dispense
+    as_needed.client.dispense_as_needed_ws.side_effect = dispense
     with pytest.raises(HomeAssistantError) as exc:
         await as_needed.call()
     assert exc.value.translation_key == "dispense_journal_unavailable"
@@ -303,16 +309,16 @@ async def test_as_needed_button_press_uses_admin_guard_and_requests_one_pill(
     user = await hass.auth.async_create_user("Regular", group_ids=[GROUP_ID_USER])
     with pytest.raises(Unauthorized):
         await as_needed_button(Context(user_id=user.id))
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
-    async def dispense(pill_id, quantity, *, on_start_sent):
-        assert (pill_id, quantity) == (123, 1)
+    async def dispense(pill_id, quantity, *, dry_run, confirm, on_start_sent):
+        assert (pill_id, quantity, dry_run, confirm) == (123, 1, False, True)
         await on_start_sent()
         assert as_needed.session.as_needed_dispense_pending
 
-    as_needed.client.dispense_as_needed.side_effect = dispense
+    as_needed.client.dispense_as_needed_ws.side_effect = dispense
     await as_needed_button()
-    as_needed.client.dispense_as_needed.assert_awaited_once()
+    as_needed.client.dispense_as_needed_ws.assert_awaited_once()
 
 
 async def test_as_needed_button_does_not_queue_while_busy(as_needed, as_needed_button):
@@ -320,7 +326,7 @@ async def test_as_needed_button_does_not_queue_while_busy(as_needed, as_needed_b
         with pytest.raises(ServiceValidationError) as exc:
             await as_needed_button()
     assert exc.value.translation_key == "dispense_in_progress"
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -337,4 +343,4 @@ async def test_as_needed_button_rejects_stale_inventory(
     with pytest.raises(ServiceValidationError) as exc:
         await as_needed_button()
     assert exc.value.translation_key == "as_needed_medication_unavailable"
-    as_needed.client.dispense_as_needed.assert_not_awaited()
+    as_needed.client.dispense_as_needed_ws.assert_not_awaited()

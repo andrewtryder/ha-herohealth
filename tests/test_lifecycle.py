@@ -3,9 +3,18 @@
 import asyncio
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
+from herohealth import (
+    AuthError,
+    DispenseOutcomeUnknown,
+    HeroApiError,
+    HeroConnectionError,
+    HeroError,
+    RateLimitError,
+    TokenSet,
+)
 from homeassistant.core import Context, is_callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
@@ -25,15 +34,6 @@ from custom_components.hero_health import (
     async_setup_entry,
     async_unload_entry,
 )
-from custom_components.hero_health.api.exceptions import (
-    HeroApiError,
-    HeroAuthenticationError,
-    HeroConnectionError,
-    HeroDispenseOutcomeUnknown,
-    HeroError,
-    HeroRateLimitError,
-)
-from custom_components.hero_health.api.models import HeroTokens
 from custom_components.hero_health.const import (
     DOMAIN,
     SERVICE_DISPENSE,
@@ -50,9 +50,28 @@ class LifecycleClient:
         self.access_token = access_token
         self.auth_failures = auth_failures
         self.calls = []
+        self.device = SimpleNamespace(
+            check_offline=self.check_hero_offline,
+            last_d2d_config=self.last_d2d_config,
+        )
+        self.user = SimpleNamespace(
+            status=self.user_status,
+            flags=self.user_flags,
+        )
+        self.home = SimpleNamespace(
+            doses=self.home_screen_doses,
+            events=self.get_home_screen_events,
+        )
+        self.insights = SimpleNamespace(stats=self.stats)
+        self.meds = SimpleNamespace(pills_by_schedules=self.pills_by_schedules)
 
-    def set_tokens(self, access_token):
-        self.access_token = access_token
+    @property
+    def tokens(self):
+        return None
+
+    @tokens.setter
+    def tokens(self, value):
+        self.access_token = value.access_token if value is not None else None
 
     async def check_hero_offline(self):
         self.calls.append(("offline", self.access_token))
@@ -61,6 +80,10 @@ class LifecycleClient:
     async def user_status(self):
         self.calls.append(("status", self.access_token))
         return {"status": "online"}
+
+    async def user_flags(self):
+        self.calls.append(("flags", self.access_token))
+        return {}
 
     async def last_d2d_config(self):
         self.calls.append(("config", self.access_token))
@@ -74,10 +97,10 @@ class LifecycleClient:
         self.calls.append(("events", self.access_token))
         if self.auth_failures:
             self.auth_failures -= 1
-            raise HeroAuthenticationError("expired")
+            raise AuthError("expired")
         return {}
 
-    async def stats(self, _date):
+    async def stats(self, *, date):
         self.calls.append(("stats", self.access_token))
         return {}
 
@@ -93,6 +116,7 @@ def _real_session(client, tokens, auth):
     session._persist = False
     session._email, session._password = "test@example.invalid", "fake-password"
     session._auth = auth
+    session._sdk = client
     session.client = client
     return session
 
@@ -170,7 +194,7 @@ class FakeSession:
 
     async def async_execute(self, operation):
         self.executed = await operation(
-            SimpleNamespace(dispense_scheduled_dose=AsyncMock())
+            SimpleNamespace(dispense_scheduled_ws=AsyncMock())
         )
 
 
@@ -210,7 +234,7 @@ class RegistrySession:
 
     async def _execute(self, operation):
         return await operation(
-            SimpleNamespace(dispense_scheduled_dose=AsyncMock(return_value={}))
+            SimpleNamespace(dispense_scheduled_ws=AsyncMock(return_value={}))
         )
 
     async def async_last_dispense_id(self):
@@ -567,9 +591,9 @@ async def test_dispense_aborts_when_immediate_refresh_fails():
 @pytest.mark.parametrize(
     "error",
     [
-        HeroDispenseOutcomeUnknown("unknown"),
+        DispenseOutcomeUnknown("unknown"),
         HeroConnectionError("offline"),
-        HeroAuthenticationError("expired"),
+        AuthError("expired"),
     ],
 )
 async def test_dispense_translates_safety_failures(error):
@@ -607,12 +631,12 @@ async def test_dispense_translates_safety_failures(error):
     with pytest.raises(HomeAssistantError):
         await _async_dispense(hass, call)
 
-    expected_refreshes = 2 if isinstance(error, HeroDispenseOutcomeUnknown) else 1
+    expected_refreshes = 2 if isinstance(error, DispenseOutcomeUnknown) else 1
     assert coordinator.refreshed == expected_refreshes
 
 
 @pytest.mark.asyncio
-async def test_session_initialization_and_token_login_paths(monkeypatch):
+async def test_session_initialization_and_token_login_paths():
     session = object.__new__(HeroSession)
     session._persist = False
     session._store = SimpleNamespace(
@@ -627,33 +651,35 @@ async def test_session_initialization_and_token_login_paths(monkeypatch):
     )
     session._auth = SimpleNamespace(
         login_with_password=AsyncMock(
-            return_value=HeroTokens("access", "refresh", 3600, 9999999999)
+            return_value=TokenSet(
+                "access", "refresh", expires_in=3600, created_at=9999999999
+            )
         )
     )
     session._http = SimpleNamespace()
-    session.client = None
-    monkeypatch.setattr(
-        "custom_components.hero_health.session.HeroCloudClient",
-        lambda *_args: SimpleNamespace(set_tokens=lambda _token: None),
-    )
+    session._sdk = SimpleNamespace(tokens=None)
+    session.client = session._sdk
     client = await session.async_initialize()
     assert client is session.client
     assert session._auth.login_with_password.await_count == 1
+    assert session._sdk.tokens.access_token == "access"
 
 
 @pytest.mark.asyncio
 async def test_session_refresh_fallback_and_nonpersistent_state():
     session = object.__new__(HeroSession)
     session._lock = asyncio.Lock()
-    session._tokens = HeroTokens("expired", "refresh", 1, 0)
+    session._tokens = TokenSet("expired", "refresh", expires_in=1, created_at=0)
     session._email, session._password = "test@example.invalid", "fake-password"
     session._persist = False
     session._store = SimpleNamespace(async_load=AsyncMock(), async_save=AsyncMock())
     session.client = None
     session._auth = SimpleNamespace(
-        refresh_access_token=AsyncMock(side_effect=HeroAuthenticationError("expired")),
+        refresh_access_token=AsyncMock(side_effect=AuthError("expired")),
         login_with_password=AsyncMock(
-            return_value=HeroTokens("new", "refresh", 3600, 9999999999)
+            return_value=TokenSet(
+                "new", "refresh", expires_in=3600, created_at=9999999999
+            )
         ),
     )
     await session._async_ensure_tokens()
@@ -667,19 +693,22 @@ async def test_session_refresh_fallback_and_nonpersistent_state():
 async def test_session_persists_refreshed_token_and_updates_client():
     session = object.__new__(HeroSession)
     session._lock = asyncio.Lock()
-    session._tokens = HeroTokens("expired", "refresh", 1, 0)
+    session._tokens = TokenSet("expired", "refresh", expires_in=1, created_at=0)
     session._email, session._password = "test@example.invalid", "fake-password"
     session._persist = True
     session._store = SimpleNamespace(async_save=AsyncMock())
-    session.client = SimpleNamespace(set_tokens=Mock())
+    session._sdk = SimpleNamespace(tokens=None)
+    session.client = session._sdk
     session._auth = SimpleNamespace(
         refresh_access_token=AsyncMock(
-            return_value=HeroTokens("new", "new-refresh", 3600, 9999999999)
+            return_value=TokenSet(
+                "new", "new-refresh", expires_in=3600, created_at=9999999999
+            )
         )
     )
     await session._async_ensure_tokens()
     session._store.async_save.assert_awaited_once()
-    session.client.set_tokens.assert_called_once_with("new")
+    assert session._sdk.tokens.access_token == "new"
 
 
 @pytest.mark.asyncio
@@ -692,9 +721,9 @@ async def test_forced_login_auth_failure_is_preserved():
     session._store = SimpleNamespace()
     session.client = None
     session._auth = SimpleNamespace(
-        login_with_password=AsyncMock(side_effect=HeroAuthenticationError("invalid"))
+        login_with_password=AsyncMock(side_effect=AuthError("invalid"))
     )
-    with pytest.raises(HeroAuthenticationError):
+    with pytest.raises(AuthError):
         await session._async_ensure_tokens(force_login=True)
 
 
@@ -722,13 +751,22 @@ async def test_coordinator_stats_date_uses_ha_local_timezone(hass, monkeypatch):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     stats_mock = AsyncMock(return_value={"stats": {}})
     client_mock = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={"status": "online"}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=stats_mock,
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={"hero_offline": False}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={"status": "online"}),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={"dates": []}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=stats_mock),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute(operation):
@@ -738,22 +776,31 @@ async def test_coordinator_stats_date_uses_ha_local_timezone(hass, monkeypatch):
     coordinator = HeroCoordinator(hass, entry, session)
     data = await coordinator._async_update_data()
     assert data is not None
-    stats_mock.assert_awaited_once_with("2026-06-10")
+    stats_mock.assert_awaited_once_with(date="2026-06-10")
 
 
 @pytest.mark.asyncio
 async def test_coordinator_update_data_error_handling(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
 
-    # HeroAuthenticationError -> ConfigEntryAuthFailed
+    # AuthError -> ConfigEntryAuthFailed
     auth_failing_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(side_effect=HeroAuthenticationError("auth error")),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={}),
-        home_screen_doses=AsyncMock(return_value={}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(side_effect=AuthError("auth error")),
+            last_d2d_config=AsyncMock(return_value={}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute_auth(operation):
@@ -767,13 +814,22 @@ async def test_coordinator_update_data_error_handling(hass):
 
     # HeroError on status check -> UpdateFailed
     status_exc_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(side_effect=HeroError("offline error")),
-        last_d2d_config=AsyncMock(return_value={}),
-        home_screen_doses=AsyncMock(return_value={}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={"hero_offline": False}),
+            last_d2d_config=AsyncMock(return_value={}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(side_effect=HeroError("offline error")),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute_status(operation):
@@ -940,13 +996,22 @@ async def test_scheduled_eligibility_refresh_logs_exception(hass, caplog):
 async def test_required_dose_failure_does_not_replace_prior_snapshot(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(side_effect=HeroConnectionError("temporary")),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={"hero_offline": False}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(side_effect=HeroConnectionError("temporary")),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute(operation):
@@ -963,13 +1028,22 @@ async def test_required_dose_failure_does_not_replace_prior_snapshot(hass):
 async def test_required_dose_rate_limit_is_not_swallowed(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(side_effect=HeroRateLimitError(17)),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(side_effect=RateLimitError("limited", retry_after=17)),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute(operation):
@@ -986,13 +1060,22 @@ async def test_required_dose_rate_limit_is_not_swallowed(hass):
 async def test_malformed_required_doses_fail_snapshot(hass, bad_doses):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value=bad_doses),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value=bad_doses),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute(operation):
@@ -1023,13 +1106,22 @@ async def test_malformed_required_endpoints_fail_snapshot(
 ):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value=bad_offline),
-        user_status=AsyncMock(return_value=bad_status),
-        last_d2d_config=AsyncMock(return_value=bad_config),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(return_value={"schedules": []}),
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value=bad_offline),
+            last_d2d_config=AsyncMock(return_value=bad_config),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value=bad_status),
+            flags=AsyncMock(return_value={}),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={"dates": []}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
     )
 
     async def execute(operation):
@@ -1047,17 +1139,27 @@ async def test_malformed_required_endpoints_fail_snapshot(
 async def test_pills_by_schedules_variations(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
 
+    def _make_sched_client(pills_by_schedules_mock):
+        return SimpleNamespace(
+            device=SimpleNamespace(
+                check_offline=AsyncMock(return_value={"hero_offline": False}),
+                last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+            ),
+            user=SimpleNamespace(
+                status=AsyncMock(return_value={}),
+                flags=AsyncMock(return_value={}),
+            ),
+            home=SimpleNamespace(
+                doses=AsyncMock(return_value={"dates": []}),
+                events=AsyncMock(return_value={}),
+            ),
+            insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+            meds=SimpleNamespace(pills_by_schedules=pills_by_schedules_mock),
+        )
+
     # Success populates schedules
-    good_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(
-            return_value={"schedules": [{"schedule_id": "1"}]}
-        ),
+    good_client = _make_sched_client(
+        AsyncMock(return_value={"schedules": [{"schedule_id": "1"}]})
     )
     coord = HeroCoordinator(
         hass, entry, SimpleNamespace(async_execute=lambda op: op(good_client))
@@ -1066,14 +1168,8 @@ async def test_pills_by_schedules_variations(hass):
     assert data["schedules"] == {"schedules": [{"schedule_id": "1"}]}
 
     # Connection failure on optional schedules endpoint does not fail snapshot
-    conn_fail_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(side_effect=HeroConnectionError("conn timeout")),
+    conn_fail_client = _make_sched_client(
+        AsyncMock(side_effect=HeroConnectionError("conn timeout"))
     )
     coord2 = HeroCoordinator(
         hass, entry, SimpleNamespace(async_execute=lambda op: op(conn_fail_client))
@@ -1083,14 +1179,8 @@ async def test_pills_by_schedules_variations(hass):
     assert data2["doses"]["dates"] == []
 
     # Rate limit error on optional schedules endpoint does not fail snapshot
-    rate_fail_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(side_effect=HeroRateLimitError(60)),
+    rate_fail_client = _make_sched_client(
+        AsyncMock(side_effect=RateLimitError("limited", retry_after=60))
     )
     coord3 = HeroCoordinator(
         hass, entry, SimpleNamespace(async_execute=lambda op: op(rate_fail_client))
@@ -1099,16 +1189,8 @@ async def test_pills_by_schedules_variations(hass):
     assert data3["schedules"] is None
 
     # Auth error on optional schedules endpoint raises ConfigEntryAuthFailed
-    auth_fail_client = SimpleNamespace(
-        check_hero_offline=AsyncMock(return_value={"hero_offline": False}),
-        user_status=AsyncMock(return_value={}),
-        last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
-        home_screen_doses=AsyncMock(return_value={"dates": []}),
-        get_home_screen_events=AsyncMock(return_value={}),
-        stats=AsyncMock(return_value={}),
-        pills_by_schedules=AsyncMock(
-            side_effect=HeroAuthenticationError("auth failed")
-        ),
+    auth_fail_client = _make_sched_client(
+        AsyncMock(side_effect=AuthError("auth failed"))
     )
     coord4 = HeroCoordinator(
         hass, entry, SimpleNamespace(async_execute=lambda op: op(auth_fail_client))
@@ -1122,7 +1204,7 @@ async def test_coordinator_rate_limit_retry_after_fallback(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
 
     async def execute_none(_operation):
-        raise HeroRateLimitError(None)
+        raise RateLimitError("limited", retry_after=None)
 
     with pytest.raises(UpdateFailed) as raised:
         await HeroCoordinator(
@@ -1144,12 +1226,14 @@ async def test_coordinator_polling_proactively_refreshes_expired_token(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = LifecycleClient()
     refresh = AsyncMock(
-        return_value=HeroTokens("refreshed", "refresh", 3600, 9999999999)
+        return_value=TokenSet(
+            "refreshed", "refresh", expires_in=3600, created_at=9999999999
+        )
     )
     login = AsyncMock()
     session = _real_session(
         client,
-        HeroTokens("expired", "refresh", 1, 0),
+        TokenSet("expired", "refresh", expires_in=1, created_at=0),
         SimpleNamespace(refresh_access_token=refresh, login_with_password=login),
     )
 
@@ -1167,7 +1251,7 @@ async def test_coordinator_polling_does_not_refresh_valid_token(hass):
     login = AsyncMock()
     session = _real_session(
         client,
-        HeroTokens("valid", "refresh", 3600, 9999999999),
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
         SimpleNamespace(refresh_access_token=refresh, login_with_password=login),
     )
 
@@ -1181,13 +1265,19 @@ async def test_coordinator_polling_does_not_refresh_valid_token(hass):
 async def test_coordinator_retries_entire_snapshot_after_endpoint_auth_failure(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = LifecycleClient(auth_failures=1)
-    login = AsyncMock(return_value=HeroTokens("recovered", "refresh", 3600, 9999999999))
+    login = AsyncMock(
+        return_value=TokenSet(
+            "recovered", "refresh", expires_in=3600, created_at=9999999999
+        )
+    )
     session = _real_session(
         client,
-        HeroTokens("valid", "refresh", 3600, 9999999999),
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
         SimpleNamespace(
             refresh_access_token=AsyncMock(
-                return_value=HeroTokens("recovered", "refresh", 3600, 9999999999)
+                return_value=TokenSet(
+                    "recovered", "refresh", expires_in=3600, created_at=9999999999
+                )
             ),
             login_with_password=login,
         ),
@@ -1207,11 +1297,13 @@ async def test_coordinator_raises_auth_failed_after_retry_auth_failure(hass):
     client = LifecycleClient(auth_failures=2)
     session = _real_session(
         client,
-        HeroTokens("valid", "refresh", 3600, 9999999999),
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
         SimpleNamespace(
             refresh_access_token=AsyncMock(),
             login_with_password=AsyncMock(
-                return_value=HeroTokens("recovered", "refresh", 3600, 9999999999)
+                return_value=TokenSet(
+                    "recovered", "refresh", expires_in=3600, created_at=9999999999
+                )
             ),
         ),
     )
@@ -1225,12 +1317,12 @@ async def test_coordinator_raises_auth_failed_after_retry_auth_failure(hass):
 async def test_coordinator_normalizes_non_auth_optional_endpoint_failure(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = LifecycleClient()
-    client.get_home_screen_events = AsyncMock(side_effect=HeroApiError("unavailable"))
+    client.home.events = AsyncMock(side_effect=HeroApiError("unavailable"))
     refresh = AsyncMock()
     login = AsyncMock()
     session = _real_session(
         client,
-        HeroTokens("valid", "refresh", 3600, 9999999999),
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
         SimpleNamespace(refresh_access_token=refresh, login_with_password=login),
     )
 
@@ -1254,14 +1346,16 @@ async def test_coordinator_normalizes_non_auth_optional_endpoint_failure(hass):
 async def test_coordinator_reads_explicit_vacation_mode_flag(hass, flags, expected):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = LifecycleClient()
-    client.user_flags = AsyncMock(return_value=flags)
+    client.user.flags = AsyncMock(return_value=flags)
     session = _real_session(
-        client, HeroTokens("valid", "refresh", 3600, 9999999999), SimpleNamespace()
+        client,
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
+        SimpleNamespace(),
     )
 
     data = await HeroCoordinator(hass, entry, session)._async_update_data()
 
-    client.user_flags.assert_awaited_once()
+    client.user.flags.assert_awaited_once()
     assert data["vacation_mode"] is expected
     assert "flags" not in data
 
@@ -1269,12 +1363,12 @@ async def test_coordinator_reads_explicit_vacation_mode_flag(hass, flags, expect
 async def test_missing_permission_for_flags_keeps_the_other_entities_available(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
     client = LifecycleClient()
-    client.user_flags = AsyncMock(side_effect=HeroAuthenticationError("unavailable"))
+    client.user.flags = AsyncMock(side_effect=AuthError("unavailable"))
     refresh = AsyncMock()
     login = AsyncMock()
     session = _real_session(
         client,
-        HeroTokens("valid", "refresh", 3600, 9999999999),
+        TokenSet("valid", "refresh", expires_in=3600, created_at=9999999999),
         SimpleNamespace(refresh_access_token=refresh, login_with_password=login),
     )
 
@@ -1290,18 +1384,20 @@ async def test_missing_permission_for_flags_keeps_the_other_entities_available(h
 async def test_session_serializes_concurrent_token_refreshes():
     client = LifecycleClient()
     refresh = AsyncMock(
-        return_value=HeroTokens("refreshed", "refresh", 3600, 9999999999)
+        return_value=TokenSet(
+            "refreshed", "refresh", expires_in=3600, created_at=9999999999
+        )
     )
     session = _real_session(
         client,
-        HeroTokens("expired", "refresh", 1, 0),
+        TokenSet("expired", "refresh", expires_in=1, created_at=0),
         SimpleNamespace(refresh_access_token=refresh, login_with_password=AsyncMock()),
     )
 
     await asyncio.gather(session._async_ensure_tokens(), session._async_ensure_tokens())
 
     refresh.assert_awaited_once_with("refresh")
-    assert client.access_token == "refreshed"
+    assert session.tokens.access_token == "refreshed"
 
 
 @pytest.mark.asyncio
@@ -1309,7 +1405,7 @@ async def test_coordinator_rate_limit_is_transient_and_uses_retry_after(hass):
     entry = SimpleNamespace(entry_id="entry-1", unique_id="hero-1")
 
     async def execute(_operation):
-        raise HeroRateLimitError(120)
+        raise RateLimitError("limited", retry_after=120)
 
     with pytest.raises(UpdateFailed) as raised:
         await HeroCoordinator(
@@ -1322,7 +1418,7 @@ async def test_coordinator_rate_limit_is_transient_and_uses_retry_after(hass):
 async def test_setup_translates_auth_failure_to_config_entry_auth_failed(monkeypatch):
     class FailingAuthSession(FakeSession):
         async def async_initialize(self):
-            raise HeroAuthenticationError("invalid credentials")
+            raise AuthError("invalid credentials")
 
     entry = SimpleNamespace(
         entry_id="entry",
@@ -1455,3 +1551,121 @@ async def test_admin_services_registered_with_admin_permission(hass, monkeypatch
             context=non_admin_context,
             blocking=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_setup_and_dispense_rate_limit_are_transient(monkeypatch):
+    from herohealth import DispenseJournalError
+    from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+
+    from custom_components.hero_health import async_dispense_dose
+
+    class RateLimitedSession(FakeSession):
+        async def async_initialize(self):
+            raise RateLimitError("limited", retry_after=60)
+
+    entry = SimpleNamespace(
+        entry_id="entry-rl",
+        data={"email": "test@example.invalid", "password": "fake"},
+        runtime_data=None,
+    )
+    hass = SimpleNamespace(services=FakeServices(), config_entries=FakeEntries([entry]))
+    monkeypatch.setattr("custom_components.hero_health.HeroSession", RateLimitedSession)
+    with pytest.raises(ConfigEntryNotReady):
+        await async_setup_entry(hass, entry)
+
+    # RateLimitError in async_dispense_dose -> connection_failure
+    dose = dt_util.now().isoformat()
+
+    class RLDispenseSession(FakeSession):
+        async def async_execute(self, _operation):
+            raise RateLimitError("limited", retry_after=30)
+
+    rl_session = RLDispenseSession()
+    coord = FakeCoordinator(None, entry, rl_session)
+    coord.data = {
+        "doses": {
+            "dates": [
+                {
+                    "times": [
+                        {
+                            "scheduled_datetime": dose,
+                            "doses": [{"state": "time_to_take"}],
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    entry.runtime_data = SimpleNamespace(coordinator=coord)
+    admin_user = SimpleNamespace(id="admin", is_admin=True)
+    hass2 = SimpleNamespace(
+        config_entries=FakeEntries([entry]),
+        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=admin_user)),
+    )
+    with pytest.raises(HomeAssistantError) as exc:
+        await async_dispense_dose(hass2, "entry-rl", context=Context(user_id="admin"))
+    assert exc.value.translation_key == "connection_failure"
+
+    # DispenseJournalError on post-dispense scheduled save
+    class FailingJournalSaveSession(FakeSession):
+        async def async_execute(self, operation):
+            ws = AsyncMock(return_value={"status": "completed"})
+            return await operation(SimpleNamespace(dispense_scheduled_ws=ws))
+
+        async def async_save_dispense_id(self, _ident):
+            raise DispenseJournalError("disk full")
+
+    coord2 = FakeCoordinator(None, entry, FailingJournalSaveSession())
+    coord2.data = coord.data
+    entry.runtime_data = SimpleNamespace(coordinator=coord2)
+    with pytest.raises(HomeAssistantError) as jexc:
+        await async_dispense_dose(hass2, "entry-rl", context=Context(user_id="admin"))
+    assert jexc.value.translation_key == "dispense_journal_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_propagates_cancelled_error_and_single_login_retry(hass):
+    entry = SimpleNamespace(entry_id="entry-cancel", unique_id="hero-1")
+    client = SimpleNamespace(
+        device=SimpleNamespace(
+            check_offline=AsyncMock(return_value={}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        ),
+        user=SimpleNamespace(
+            status=AsyncMock(return_value={}),
+            flags=AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        home=SimpleNamespace(
+            doses=AsyncMock(return_value={"dates": []}),
+            events=AsyncMock(return_value={}),
+        ),
+        insights=SimpleNamespace(stats=AsyncMock(return_value={})),
+        meds=SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        ),
+    )
+    coord = HeroCoordinator(
+        hass, entry, SimpleNamespace(async_execute=lambda op: op(client))
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await coord._async_fetch_snapshot(client)
+
+    # async_execute calls login_with_password once when refresh+password fail
+    session = object.__new__(HeroSession)
+    session._lock = asyncio.Lock()
+    session._state_lock = asyncio.Lock()
+    session._tokens = TokenSet("acc", "ref", expires_in=3600, created_at=9_999_999_999)
+    session._email = "u@example.invalid"
+    session._password = "pw"
+    session._persist = False
+    session._store = SimpleNamespace(async_save=AsyncMock())
+    session.client = SimpleNamespace()
+    login_mock = AsyncMock(side_effect=AuthError("bad creds"))
+    session._auth = SimpleNamespace(
+        refresh_access_token=AsyncMock(side_effect=AuthError("revoked")),
+        login_with_password=login_mock,
+    )
+    with pytest.raises(AuthError):
+        await session.async_execute(AsyncMock(side_effect=AuthError("401")))
+    assert login_mock.await_count == 1

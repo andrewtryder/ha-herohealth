@@ -1,20 +1,22 @@
 """End-to-end config-flow behavior using Home Assistant's flow manager."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import voluptuous as vol
+from herohealth import (
+    AuthError,
+    HeroConnectionError,
+    HeroError,
+    RateLimitError,
+    TokenSet,
+)
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.selector import TextSelector
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.hero_health.api.exceptions import (
-    HeroAuthenticationError,
-    HeroConnectionError,
-    HeroError,
-)
-from custom_components.hero_health.api.models import HeroTokens
 from custom_components.hero_health.const import CONF_ACCOUNT_ID, DOMAIN
 
 
@@ -39,16 +41,25 @@ class FakeClient:
     def __init__(self, accounts, status_data=None):
         self.accounts = accounts
         status_return = status_data if status_data is not None else {}
-        self.user_status = AsyncMock(return_value=status_return)
-        self.check_hero_offline = AsyncMock(return_value={"hero_offline": False})
-        self.last_d2d_config = AsyncMock(return_value={"config": {"pills": []}})
-        self.home_screen_doses = AsyncMock(return_value={"dates": []})
-        self.get_home_screen_events = AsyncMock(return_value={})
-        self.stats = AsyncMock(return_value={})
-        self.pills_by_schedules = AsyncMock(return_value={"schedules": []})
-
-    async def caregiver_patient_list(self):
-        return self.accounts
+        self.user = SimpleNamespace(
+            status=AsyncMock(return_value=status_return),
+            flags=AsyncMock(return_value={"in_vacation_mode": False}),
+        )
+        self.device = SimpleNamespace(
+            check_offline=AsyncMock(return_value={"hero_offline": False}),
+            last_d2d_config=AsyncMock(return_value={"config": {"pills": []}}),
+        )
+        self.home = SimpleNamespace(
+            doses=AsyncMock(return_value={"dates": []}),
+            events=AsyncMock(return_value={}),
+        )
+        self.insights = SimpleNamespace(stats=AsyncMock(return_value={}))
+        self.meds = SimpleNamespace(
+            pills_by_schedules=AsyncMock(return_value={"schedules": []})
+        )
+        self.caregivers = SimpleNamespace(
+            patient_list=AsyncMock(return_value=self.accounts)
+        )
 
 
 class FakeSession:
@@ -60,7 +71,9 @@ class FakeSession:
 
     def __init__(self, *_args, **_kwargs):
         self.client = FakeClient(self.accounts, self.status_data)
-        self.tokens = HeroTokens("fresh-access", "fresh-refresh", 3600, 9999999999)
+        self.tokens = TokenSet(
+            "fresh-access", "fresh-refresh", expires_in=3600, created_at=9999999999
+        )
 
     async def async_initialize(self):
         if self.initialize_errors:
@@ -149,7 +162,8 @@ async def test_user_flow_selects_multiple_accounts(hass, fake_sessions):
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (HeroAuthenticationError("no"), "invalid_auth"),
+        (AuthError("no"), "invalid_auth"),
+        (RateLimitError("limited", retry_after=60), "cannot_connect"),
         (HeroConnectionError("no"), "cannot_connect"),
         (HeroError("generic"), "invalid_response"),
     ],
@@ -184,8 +198,17 @@ async def test_flow_handles_empty_accounts_and_validation_errors(hass, fake_sess
     )
     assert result["errors"] == {"base": "cannot_connect"}
 
+    # Validation RateLimitError -> cannot_connect (never invalid_auth)
+    fake_sessions.initialize_errors = [None, RateLimitError("limited", retry_after=30)]
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "user"},
+        data={CONF_EMAIL: "test@example.invalid", CONF_PASSWORD: "fake-password"},
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+
     # Validation HeroAuthenticationError
-    fake_sessions.initialize_errors = [None, HeroAuthenticationError("auth")]
+    fake_sessions.initialize_errors = [None, AuthError("auth")]
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "user"},
@@ -350,7 +373,9 @@ async def test_reauth_updates_existing_entry(hass, fake_sessions, hass_storage):
                 "email": "test@example.invalid",
                 "account_id": "fake-account-1",
             },
-            "tokens": HeroTokens("stale", "stale-refresh", 3600, 1).as_dict(),
+            "tokens": TokenSet(
+                "stale", "stale-refresh", expires_in=3600, created_at=1
+            ).to_dict(),
             "dispense_journal": journal,
         },
     )
@@ -388,7 +413,7 @@ async def test_reauth_confirm_shows_invalid_auth_on_same_step(hass, fake_session
         },
     )
     entry.add_to_hass(hass)
-    fake_sessions.initialize_error = HeroAuthenticationError("bad")
+    fake_sessions.initialize_error = AuthError("bad")
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id},
@@ -421,7 +446,9 @@ async def test_reconfigure_hands_off_tokens_and_drops_foreign_journal(
         key,
         {
             "identity": {"email": "old@example.invalid", "account_id": "x"},
-            "tokens": HeroTokens("stale", "stale-refresh", 3600, 1).as_dict(),
+            "tokens": TokenSet(
+                "stale", "stale-refresh", expires_in=3600, created_at=1
+            ).to_dict(),
             "dispense_journal": {"2026-01-01T08:00:00+00:00": {"status": "x"}},
         },
     )
@@ -557,7 +584,8 @@ async def test_reconfigure_aborts_if_new_account_already_configured(
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (HeroAuthenticationError("no"), "invalid_auth"),
+        (AuthError("no"), "invalid_auth"),
+        (RateLimitError("limited"), "cannot_connect"),
         (HeroConnectionError("no"), "cannot_connect"),
     ],
 )

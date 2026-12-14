@@ -6,6 +6,14 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
+from herohealth import (
+    AuthError,
+    HeroConnectionError,
+    HeroError,
+    RateLimitError,
+    TokenSet,
+)
+from herohealth.protocol import extract_discovered_accounts
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -19,8 +27,6 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api.exceptions import HeroAuthenticationError, HeroConnectionError, HeroError
-from .api.models import HeroTokens
 from .const import (
     CONF_ACCOUNT_ID,
     CONF_SCAN_INTERVAL,
@@ -64,38 +70,12 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         step_id = "reconfigure" if is_reconfigure else "user"
         try:
             client = await session.async_initialize()
-            accounts = await client.caregiver_patient_list()
-            raw_accounts: list[Any] | None = None
-            if isinstance(accounts, list):
-                raw_accounts = accounts
-            elif isinstance(accounts, dict) and isinstance(
-                accounts.get("results"), list
-            ):
-                raw_accounts = accounts["results"]
-
-            if raw_accounts is not None:
-                self._accounts = [
-                    a
-                    for a in raw_accounts
-                    if isinstance(a, dict)
-                    and a.get("account_id") is not None
-                    and str(a.get("account_id")).strip()
-                ]
-                # Fallback for primary dispenser accounts where caregiver_patient_list
-                # returns an empty list, but user_status reports an account_id.
-                if not self._accounts and len(raw_accounts) == 0:
-                    status = await client.user_status()
-                    primary_id = (
-                        status.get("account_id") if isinstance(status, dict) else None
-                    )
-                    if (isinstance(primary_id, str) and primary_id.strip()) or (
-                        isinstance(primary_id, int)
-                        and not isinstance(primary_id, bool)
-                        and primary_id > 0
-                    ):
-                        self._accounts = [{"account_id": str(primary_id).strip()}]
-            else:
-                self._accounts = []
+            accounts_payload = await client.caregivers.patient_list()
+            accounts = extract_discovered_accounts(accounts_payload)
+            if accounts is not None and len(accounts) == 0:
+                status_payload = await client.user.status()
+                accounts = extract_discovered_accounts(accounts_payload, status_payload)
+            self._accounts = accounts or []
             if not self._accounts:
                 return self.async_show_form(
                     step_id=step_id,
@@ -118,7 +98,13 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     }
                 ),
             )
-        except HeroAuthenticationError:
+        except RateLimitError:
+            return self.async_show_form(
+                step_id=step_id,
+                data_schema=_schema(),
+                errors={"base": "cannot_connect"},
+            )
+        except AuthError:
             return self.async_show_form(
                 step_id=step_id, data_schema=_schema(), errors={"base": "invalid_auth"}
             )
@@ -178,9 +164,11 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         try:
             client = await validation.async_initialize()
-            await client.user_status(account_id)
+            await client.user.status(account_id=account_id)
             tokens = validation.tokens
-        except HeroAuthenticationError:
+        except RateLimitError:
+            return self._show_error(step_id, schema, "cannot_connect")
+        except AuthError:
             return self._show_error(step_id, schema, "invalid_auth")
         except HeroConnectionError:
             return self._show_error(step_id, schema, "cannot_connect")
@@ -222,14 +210,9 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_hand_off_tokens(
-        self, entry: ConfigEntry, tokens: HeroTokens | None, data: dict[str, str]
+        self, entry: ConfigEntry, tokens: TokenSet | None, data: dict[str, str]
     ) -> None:
-        """Replace the entry's stale persisted tokens with the validated ones.
-
-        Without this, the reloaded entry would retry the rejected refresh token
-        and never pick up the new credentials. Reusing the fresh tokens also
-        avoids a second password login (Hero's IdP rate limits aggressively).
-        """
+        """Replace the entry's stale persisted tokens with the validated ones."""
         if tokens is None:
             return
         await async_store_entry_tokens(
@@ -250,7 +233,6 @@ class HeroHealthConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
         account_id = entry.data.get(CONF_ACCOUNT_ID) or entry.unique_id
         if not account_id:
-            # Legacy entries without a bound account use the full flow.
             return await self.async_step_user()
         if user_input is None:
             return self.async_show_form(

@@ -5,8 +5,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from herohealth import AuthError, TokenSet
 
-from custom_components.hero_health.api.models import HeroTokens
 from custom_components.hero_health.diagnostics import async_get_config_entry_diagnostics
 from custom_components.hero_health.session import (
     AS_NEEDED_DISPENSE_ATTEMPT_RETENTION_SECONDS,
@@ -44,17 +44,19 @@ class FakeAuth:
     async def refresh_access_token(self, _token):
         self.refreshes += 1
         await asyncio.sleep(0)
-        return HeroTokens("new-access", "", 3600, time.time())
+        return TokenSet("new-access", "", expires_in=3600, created_at=time.time())
 
     async def login_with_password(self, _email, _password):
         self.logins += 1
-        return HeroTokens("login-access", "login-refresh", 3600, 1)
+        return TokenSet("login-access", "login-refresh", expires_in=3600, created_at=1)
 
 
 def _make_as_needed_session(store=None, identity=None, persist=True):
     session = object.__new__(HeroSession)
     session._persist = persist
-    session._tokens = HeroTokens("access", "refresh", 3600, time.time())
+    session._tokens = TokenSet(
+        "access", "refresh", expires_in=3600, created_at=time.time()
+    )
     session._identity = identity or {
         "email": "user@example.invalid",
         "account_id": "account",
@@ -78,7 +80,7 @@ def _make_as_needed_session(store=None, identity=None, persist=True):
 async def test_expired_token_refresh_is_serialized_and_preserves_refresh_token():
     session = object.__new__(HeroSession)
     session._lock = asyncio.Lock()
-    session._tokens = HeroTokens("old", "refresh", 1, 0)
+    session._tokens = TokenSet("old", "refresh", expires_in=1, created_at=0)
     session._auth = FakeAuth()
     session._email = "test@example.invalid"
     session._password = "secret"
@@ -95,7 +97,9 @@ async def test_expired_token_refresh_is_serialized_and_preserves_refresh_token()
 async def test_dispense_ambiguity_persists_and_completion_clears_it():
     session = object.__new__(HeroSession)
     session._persist = True
-    session._tokens = HeroTokens("access", "refresh", 3600, time.time())
+    session._tokens = TokenSet(
+        "access", "refresh", expires_in=3600, created_at=time.time()
+    )
     session._identity = {"email": "user@example.invalid", "account_id": "account"}
     session._store = FakeStore()
     session._state_lock = asyncio.Lock()
@@ -313,7 +317,9 @@ async def test_as_needed_journal_survives_concurrent_token_store_update(
         async_store_entry_tokens(
             hass,
             entry_id,
-            HeroTokens("new-access", "new-refresh", 3600, time.time()),
+            TokenSet(
+                "new-access", "new-refresh", expires_in=3600, created_at=time.time()
+            ),
             "user@example.invalid",
             "account",
         )
@@ -358,7 +364,9 @@ async def test_as_needed_malformed_saved_status_is_ignored():
     store = FakeStore(
         {
             "identity": identity,
-            "tokens": HeroTokens("access", "refresh", 3600, time.time()).as_dict(),
+            "tokens": TokenSet(
+                "access", "refresh", expires_in=3600, created_at=time.time()
+            ).to_dict(),
             "as_needed_dispense_attempts": {
                 "corrupt": {"status": ["outcome_unknown"], "recorded_at": 1}
             },
@@ -500,7 +508,9 @@ async def test_session_dispense_journal_pruning_and_blocking():
 
     session = object.__new__(HeroSession)
     session._persist = True
-    session._tokens = HeroTokens("access", "refresh", 3600, time.time())
+    session._tokens = TokenSet(
+        "access", "refresh", expires_in=3600, created_at=time.time()
+    )
     session._identity = {"email": "user@example.invalid", "account_id": "account"}
     session._store = FakeStore()
     session._state_lock = asyncio.Lock()
@@ -546,7 +556,8 @@ async def test_session_non_persist_paths():
 
     await session.async_save_dispense_id("dose-1")
     assert await session.async_last_dispense_id() is None
-    await session.async_mark_dispense_start_sent("dose-2")
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_dispense_start_sent("dose-2")
     assert await session.async_dispense_outcome_unknown("dose-2") is False
     with pytest.raises(HeroDispenseJournalError):
         await session.async_mark_as_needed_dispense_start_sent("request-id")
@@ -608,19 +619,15 @@ async def test_session_legacy_state_migration():
 
 @pytest.mark.asyncio
 async def test_session_execute_reauth_fallback():
-    from unittest.mock import Mock
-
-    from custom_components.hero_health.api.exceptions import HeroAuthenticationError
-
     session = object.__new__(HeroSession)
     session._lock = asyncio.Lock()
     session._state_lock = asyncio.Lock()
-    session._tokens = HeroTokens("bad", "bad-ref", 3600, 0)
+    session._tokens = TokenSet("bad", "bad-ref", expires_in=3600, created_at=0)
     session._email = "user@example.invalid"
     session._password = "secret"
     session._persist = False
     session._store = FakeStore()
-    session.client = SimpleNamespace(set_tokens=Mock())
+    session.client = SimpleNamespace()
 
     class FailingAuth:
         def __init__(self):
@@ -629,11 +636,13 @@ async def test_session_execute_reauth_fallback():
 
         async def refresh_access_token(self, _tok):
             self.refresh_calls += 1
-            raise HeroAuthenticationError("refresh failed")
+            raise AuthError("refresh failed")
 
         async def login_with_password(self, _email, _pwd):
             self.login_calls += 1
-            return HeroTokens("good-acc", "good-ref", 3600, time.time())
+            return TokenSet(
+                "good-acc", "good-ref", expires_in=3600, created_at=time.time()
+            )
 
     session._auth = FailingAuth()
 
@@ -643,7 +652,7 @@ async def test_session_execute_reauth_fallback():
         nonlocal first_attempt
         if first_attempt:
             first_attempt = False
-            raise HeroAuthenticationError("expired")
+            raise AuthError("expired")
         return "success"
 
     result = await session.async_execute(op)
@@ -876,3 +885,40 @@ async def test_malformed_timestamp_journal_fails_conservative(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: now_ts + 172801)
     session._prune_dispense_journal()
     assert bad_key not in session.dispense_journal
+
+
+@pytest.mark.asyncio
+async def test_scheduled_journal_preserves_unknown_on_save_failure_and_cancellation():
+    store = FakeStore()
+    session = _make_as_needed_session(store=store)
+    dose = "2099-01-01T12:00:00+00:00"
+
+    # Start-sent failure / cancellation rolls back in-memory start
+    store.fail_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_mark_dispense_start_sent(dose)
+    assert dose not in session.dispense_journal
+
+    store.fail_save = False
+    store.cancel_save = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.async_mark_dispense_start_sent(dose)
+    assert dose not in session.dispense_journal
+
+    # Persist unknown hold cleanly, then fail / cancel completion: hold MUST stay intact
+    store.cancel_save = False
+    await session.async_mark_dispense_start_sent(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+
+    store.fail_save = True
+    with pytest.raises(HeroDispenseJournalError):
+        await session.async_save_dispense_id(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+    assert session.is_dispense_blocked(dose) == (True, "dispense_outcome_unknown")
+
+    store.fail_save = False
+    store.cancel_save = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.async_save_dispense_id(dose)
+    assert await session.async_dispense_outcome_unknown(dose) is True
+    assert session.is_dispense_blocked(dose) == (True, "dispense_outcome_unknown")

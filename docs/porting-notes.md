@@ -14,15 +14,14 @@
 | Hono/dashboard/middleware | config entry, coordinator, native entities |
 | Wrangler/Access/KV | removed |
 
-The deliberately unusual Hero endpoints, headers, login form action, and WebSocket
-messages are isolated under `custom_components/hero_health/api/`. They were derived
-from observed mobile-app traffic and can change without notice. Unlike the Worker,
-the integration uses a normal `wss://` aiohttp WebSocket transport.
+The HeroConnect REST endpoints, OAuth PKCE/refresh protocol, account discovery, WebSocket dispense state machines, eligibility windows, recurring schedule calculations, dose-event normalization, and dispense journal rules now live canonically in [`py-herohealth`](https://github.com/andrewtryder/py-herohealth) (`herohealth` on PyPI).
 
-Protocol discovery must use the read-only `HERO_SMOKE_SCHEMA=1 scripts/live-smoke`
-tool. It reports response shape only and must never be extended to invoke dispense
-or any mutation endpoint. The observed Android protocol header values are retained
-in `api/client.py` intentionally until new read-only evidence shows they changed.
+`ha-herohealth` consumes `herohealth` as an exact-pinned PyPI dependency (`manifest.json` + `pyproject.toml` + `uv.lock`) and retains Home Assistant-specific adapters:
+
+- `custom_components/hero_health/session.py`: `HAStoreAdapter` (wrapping HA's `Store` and per-entry asyncio storage lock) and `HeroSession` (owning the isolated `async_create_clientsession(..., cookie_jar=aiohttp.CookieJar(), auto_cleanup=False)` lifecycle).
+- `custom_components/hero_health/dispense.py`, `schedule.py`, `dose_events.py`, `entity.py`: thin Home Assistant timezone (`dt_util.get_default_time_zone()`) wrappers over `herohealth.eligibility`, `herohealth.schedule`, `herohealth.events`, and `herohealth.models`.
+
+Protocol discovery must use the read-only `HERO_SMOKE_SCHEMA=1 scripts/live-smoke` tool (backed by `herohealth.AsyncHeroClient`). It reports response shape only and must never be extended to invoke dispense or any mutation endpoint.
 
 The Worker explicit-account query-string bug is corrected: account selection is sent
 only as `x-hero-account`. Naive Hero timestamps are interpreted in Home Assistant's

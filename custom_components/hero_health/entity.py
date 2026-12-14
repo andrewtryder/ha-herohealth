@@ -1,45 +1,28 @@
-"""Shared entity helpers and pure Hero data rules."""
+"""Shared entity helpers and Home Assistant timezone-aware datetime parsing."""
 
 from __future__ import annotations
 
 from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING
 
+from herohealth.eligibility import parse_hero_datetime as _sdk_parse_hero_datetime
+from herohealth.models import is_low_medication
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
     from .coordinator import HeroCoordinator
 
-
-def is_low_medication(level_enum: str | None, calculated: str | float | None) -> bool:
-    """Classify Hero medication levels without overriding an explicit enum state."""
-    normalized_enum = (level_enum or "").strip().lower()
-    known_low = {"low", "alert", "empty"}
-    known_not_low = {"high", "medium", "mid", "midlow"}
-
-    if normalized_enum in known_low:
-        return True
-    if normalized_enum in known_not_low:
-        return False
-
-    normalized_calculated = str(calculated or "").strip().lower()
-    if normalized_calculated in known_low:
-        return True
-    try:
-        return float(calculated) < 0.25
-    except TypeError, ValueError:
-        return False
+__all__ = [
+    "HeroEntity",
+    "is_low_medication",
+    "parse_hero_datetime",
+]
 
 
 def parse_hero_datetime(value: str, tz: tzinfo | None = None) -> datetime:
     """Parse offsets as supplied; attach confirmed tz or default to HA-local."""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace(" ", "T"))
-    if parsed.tzinfo:
-        return parsed
-    if tz is not None:
-        return parsed.replace(tzinfo=tz)
-    return dt_util.as_local(parsed)
+    return _sdk_parse_hero_datetime(value, tz or dt_util.get_default_time_zone())
 
 
 class HeroEntity(CoordinatorEntity):

@@ -109,7 +109,9 @@ class DispenseAvailableSensor(HeroEntity, BinarySensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         evaluation = self._evaluation
         return {
-            "scheduled_datetime": evaluation.scheduled_datetime,
+            "scheduled_datetime": (
+                evaluation.scheduled_datetime if evaluation.eligible else None
+            ),
             "window_opens_at": evaluation.window_opens_at,
             "window_closes_at": evaluation.window_closes_at,
         }

@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
@@ -17,7 +19,8 @@ jobs:
           enable-cache: true
       - run: |
           uv venv --python 3.14 .venv-compat
-          uv pip install --python .venv-compat/bin/python "pytest-homeassistant-custom-component>=0.13,<0.14" pytest pytest-asyncio pytest-cov pytest-socket ruff
-          .venv-compat/bin/python -c "from homeassistant.const import __version__; from importlib.metadata import version; print('Future lane: HA={}, pytest-homeassistant-custom-component={}'.format(__version__, version('pytest-homeassistant-custom-component')))"
+          SDK_PIN=$(python3 -c 'import json; print([r for r in json.load(open("custom_components/hero_health/manifest.json"))["requirements"] if r.startswith("herohealth")][0])')
+          uv pip install --python .venv-compat/bin/python "pytest-homeassistant-custom-component>=0.13,<0.14" pytest pytest-asyncio pytest-cov pytest-socket ruff "$SDK_PIN"
+          .venv-compat/bin/python -c "from homeassistant.const import __version__; from importlib.metadata import version; print('Future lane: HA={}, herohealth={}, pytest-homeassistant-custom-component={}'.format(__version__, version('herohealth'), version('pytest-homeassistant-custom-component')))"
           .venv-compat/bin/ruff check .
           .venv-compat/bin/pytest --disable-socket --allow-unix-socket
