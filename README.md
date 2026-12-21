@@ -117,4 +117,6 @@ Home Assistant's recorder stores entity state changes over time. To protect sens
 
 To remove the integration, go to **Settings → Devices & services → Hero Health**, open its menu, and select **Delete**. This removes local session stores, cached tokens, and entities.
 
+If this integration is useful to you, you can support its development on [GitHub Sponsors](https://github.com/sponsors/andrewtryder) or [Ko-fi](https://ko-fi.com/andrewtryder).
+
 This community project is independent and unofficial; it is not affiliated with or endorsed by Hero Health. Hero and Hero Health belong to their respective owner. See the [license](LICENSE).
