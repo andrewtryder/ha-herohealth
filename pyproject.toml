@@ -16,7 +16,7 @@ dev = [
     "pytest-cov==7.1.0",
     "pytest-homeassistant-custom-component==0.13.357",
     "pytest-socket==0.8.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 
 [tool.uv]
