@@ -1089,7 +1089,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "herohealth", specifier = "==0.3.0" }]
+requires-dist = [{ name = "herohealth", specifier = "==0.3.1" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1182,7 +1182,7 @@ wheels = [
 
 [[package]]
 name = "herohealth"
-version = "0.3.0"
+version = "0.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1191,9 +1191,9 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/20/aa/6cd6c1fc30a39292b5d9b72fcb4b8223cc67902593c15c1ba9e9e3ea118a/herohealth-0.3.0.tar.gz", hash = "sha256:19d54c4a5788dfe9d6dc6bf69d61f666acea54c1196b5e54b2b103c3faf12514", size = 61510, upload-time = "2026-12-14T19:00:43.532Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/63/a3/2081471de94addbd9c8eab2dae61852c3d8715b146e6e8490f5935427236/herohealth-0.3.1.tar.gz", hash = "sha256:19fc3dc7f25226cf8b89d9ec553cd4317c0e085a23480d90f350976a01df992d", size = 61887, upload-time = "2026-12-29T10:53:17.535Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/a7/7fac45de2ec82b60d698f8fc1b5d625349325d86c1b425d7b264ecd86490/herohealth-0.3.0-py3-none-any.whl", hash = "sha256:9586d7ef31db2ce9562a097d30d8ee0c268ea75f37b25c48ed1bdc7486159e38", size = 66417, upload-time = "2026-12-14T19:00:42.252Z" },
+    { url = "https://files.pythonhosted.org/packages/50/37/dff41e4cd254b451ba821918d0b7f583088b65e1e824090d35521574d279/herohealth-0.3.1-py3-none-any.whl", hash = "sha256:ff1ae2b206988309d088ab299bec365ad235fadac98d7bc640b74f61dbd723a6", size = 66549, upload-time = "2026-12-29T10:53:16.243Z" },
 ]
 
 [[package]]
